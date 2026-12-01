@@ -4,7 +4,7 @@ use eframe::egui;
 use rodio::{Decoder, OutputStream, Sink, Source};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 enum PlayerEvent {
     TrackChanged {
@@ -15,6 +15,20 @@ enum PlayerEvent {
     PlaylistEnded {
         generation: u64,
     },
+}
+
+enum UpdateEvent {
+    CheckFinished(Result<Option<String>, String>),
+    InstallFinished(Result<(), String>),
+}
+
+enum UpdateState {
+    DisabledInDebug,
+    Checking,
+    Available(String),
+    UpToDate,
+    Installing,
+    Message(String),
 }
 
 struct MusicPlayerApp {
@@ -32,6 +46,9 @@ struct MusicPlayerApp {
     track_event_rx: mpsc::Receiver<PlayerEvent>,
     track_generation: Arc<AtomicU64>,
     track_gate: Arc<Mutex<()>>,
+    update_event_tx: mpsc::Sender<UpdateEvent>,
+    update_event_rx: mpsc::Receiver<UpdateEvent>,
+    update_state: UpdateState,
 }
 
 impl MusicPlayerApp {
@@ -70,8 +87,9 @@ impl MusicPlayerApp {
         let (track_event_tx, track_event_rx) = mpsc::channel();
         let track_generation = Arc::new(AtomicU64::new(0));
         let track_gate = Arc::new(Mutex::new(()));
+        let (update_event_tx, update_event_rx) = mpsc::channel();
 
-        Self {
+        let mut app = Self {
             current_file_path: None,
             sink: None,
             current_position: 0.0,
@@ -86,8 +104,53 @@ impl MusicPlayerApp {
             track_event_rx,
             track_generation,
             track_gate,
+            update_event_tx,
+            update_event_rx,
+            update_state: if cfg!(debug_assertions) {
+                UpdateState::DisabledInDebug
+            } else {
+                UpdateState::Checking
+            },
+        };
+
+        // В обычной (release) версии проверяем обновления не чаще одного раза в сутки.
+        if !cfg!(debug_assertions) && should_check_updates_today() {
+            app.start_update_check();
+        } else if !cfg!(debug_assertions) {
+            app.update_state = UpdateState::Message(
+                "Сегодня проверка уже выполнялась. Можно проверить вручную.".to_string(),
+            );
         }
-        
+
+        app
+    }
+
+    fn start_update_check(&mut self) {
+        if cfg!(debug_assertions) {
+            self.update_state = UpdateState::DisabledInDebug;
+            return;
+        }
+
+        self.update_state = UpdateState::Checking;
+        let tx = self.update_event_tx.clone();
+        std::thread::spawn(move || {
+            let result = check_for_update();
+            let _ = tx.send(UpdateEvent::CheckFinished(result));
+        });
+    }
+
+    fn start_update_install(&mut self) {
+        if cfg!(debug_assertions) {
+            self.update_state = UpdateState::DisabledInDebug;
+            return;
+        }
+
+        self.update_state = UpdateState::Installing;
+        let tx = self.update_event_tx.clone();
+        std::thread::spawn(move || {
+            let result = install_update();
+            let _ = tx.send(UpdateEvent::InstallFinished(result));
+        });
     }
 
     fn load_and_play(&mut self, path: String, auto_play: bool) {
@@ -242,6 +305,74 @@ impl MusicPlayerApp {
 
 }
 
+// Конфигурация GitHub Releases. Для обновления в Release нужно прикреплять ZIP,
+// внутри которого music_player.exe лежит в корне архива.
+fn build_github_updater() -> Result<self_update::backends::github::Update, String> {
+    let mut builder = self_update::backends::github::Update::configure();
+    builder
+        .repo_owner("OzzICher")
+        .repo_name("music_player")
+        .bin_name("music_player")
+        .bin_path_in_archive("music_player.exe")
+        .current_version(env!("CARGO_PKG_VERSION"))
+        .check_install_path_writable(true)
+        .no_confirm(true)
+        .show_output(false)
+        .timeout(Duration::from_secs(120))
+        .retries(2);
+
+    builder.build().map_err(|error| error.to_string())
+}
+
+fn check_for_update() -> Result<Option<String>, String> {
+    let updater = build_github_updater()?;
+    let available = updater
+        .is_update_available()
+        .map_err(|error| error.to_string())?;
+
+    Ok(available.map(|release| release.version().to_string()))
+}
+
+fn install_update() -> Result<(), String> {
+    let updater = build_github_updater()?;
+    let status = updater.update().map_err(|error| error.to_string())?;
+
+    if status.is_updated() {
+        // После замены exe запускаем новую версию и закрываем старый процесс.
+        self_update::restart::restart().map_err(|error| error.to_string())?;
+    }
+
+    Ok(())
+}
+
+fn should_check_updates_today() -> bool {
+    let Some(mut config_dir) = dirs::config_dir() else {
+        return true;
+    };
+
+    config_dir.push("music_player");
+    if std::fs::create_dir_all(&config_dir).is_err() {
+        return true;
+    }
+
+    let stamp_path = config_dir.join("last_update_check.txt");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    if let Ok(contents) = std::fs::read_to_string(&stamp_path) {
+        if let Ok(last_check) = contents.trim().parse::<u64>() {
+            if now.saturating_sub(last_check) < 24 * 60 * 60 {
+                return false;
+            }
+        }
+    }
+
+    let _ = std::fs::write(stamp_path, now.to_string());
+    true
+}
+
 fn draw_file_tree(ui: &mut egui::Ui, path: &std::path::Path, current_file: &Option<String>) -> Option<String> {
     let mut clicked_file = None;
     
@@ -282,6 +413,31 @@ fn draw_file_tree(ui: &mut egui::Ui, path: &std::path::Path, current_file: &Opti
 
 impl eframe::App for MusicPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Получаем результаты проверки/установки обновлений из фонового потока.
+        while let Ok(event) = self.update_event_rx.try_recv() {
+            match event {
+                UpdateEvent::CheckFinished(Ok(Some(version))) => {
+                    self.update_state = UpdateState::Available(version);
+                }
+                UpdateEvent::CheckFinished(Ok(None)) => {
+                    self.update_state = UpdateState::UpToDate;
+                }
+                UpdateEvent::CheckFinished(Err(error)) => {
+                    self.update_state = UpdateState::Message(
+                        format!("Не удалось проверить обновления: {error}"),
+                    );
+                }
+                UpdateEvent::InstallFinished(Ok(())) => {
+                    self.update_state = UpdateState::UpToDate;
+                }
+                UpdateEvent::InstallFinished(Err(error)) => {
+                    self.update_state = UpdateState::Message(
+                        format!("Не удалось установить обновление: {error}"),
+                    );
+                }
+            }
+        }
+
         // Забираем события от фонового аудиопотока, когда интерфейс снова обновится.
         while let Ok(event) = self.track_event_rx.try_recv() {
             match event {
@@ -386,6 +542,56 @@ impl eframe::App for MusicPlayerApp {
                         let path_str = path.to_string_lossy().to_string();
                         self.load_and_play(path_str, false);
                     }
+                }
+
+                let mut check_update_clicked = false;
+                let mut install_update_clicked = false;
+                egui::CollapsingHeader::new("Обновления")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label(format!("Установлена версия: {}", env!("CARGO_PKG_VERSION")));
+
+                        match &self.update_state {
+                            UpdateState::DisabledInDebug => {
+                                ui.label("Проверка обновлений доступна в release-сборке.");
+                            }
+                            UpdateState::Checking => {
+                                ui.label("Проверяю наличие обновлений...");
+                            }
+                            UpdateState::Available(version) => {
+                                ui.colored_label(
+                                    egui::Color32::GREEN,
+                                    format!("Доступна новая версия: {version}"),
+                                );
+                                if ui.button("Скачать и установить").clicked() {
+                                    install_update_clicked = true;
+                                }
+                            }
+                            UpdateState::UpToDate => {
+                                ui.label("Установлена последняя версия.");
+                            }
+                            UpdateState::Installing => {
+                                ui.label("Скачиваю и устанавливаю обновление...");
+                            }
+                            UpdateState::Message(message) => {
+                                ui.label(message);
+                            }
+                        }
+
+                        if !cfg!(debug_assertions)
+                            && !matches!(&self.update_state, UpdateState::Checking | UpdateState::Installing)
+                        {
+                            if ui.button("Проверить обновления").clicked() {
+                                check_update_clicked = true;
+                            }
+                        }
+                    });
+
+                if check_update_clicked {
+                    self.start_update_check();
+                }
+                if install_update_clicked {
+                    self.start_update_install();
                 }
 
                 ui.add_space(10.0);
