@@ -209,6 +209,30 @@ impl MusicPlayerApp {
         self.start_auto_next_worker(sink, path, generation);
     }
 
+    // Перемотка текущего трека на указанное количество секунд.
+    // Положительное значение перематывает вперёд, отрицательное — назад.
+    fn seek_by(&mut self, seconds: f64) {
+        let Some(sink) = self.sink.as_ref() else {
+            return;
+        };
+
+        if sink.empty() {
+            return;
+        }
+
+        let current_position = sink.get_pos().as_secs_f64();
+        let mut target_position = (current_position + seconds).max(0.0);
+
+        // Если длительность известна, не позволяем перемотать за конец трека.
+        if self.total_duration > 0.0 {
+            target_position = target_position.min(self.total_duration);
+        }
+
+        if sink.try_seek(Duration::from_secs_f64(target_position)).is_ok() {
+            self.current_position = target_position;
+        }
+    }
+
     fn start_auto_next_worker(&self, sink: Arc<Sink>, current_path: String, generation: u64) {
         let path_obj = std::path::Path::new(&current_path);
         let Some(parent_dir) = path_obj.parent() else {
@@ -373,7 +397,7 @@ fn should_check_updates_today() -> bool {
     true
 }
 
-fn draw_file_tree(ui: &mut egui::Ui, path: &std::path::Path, current_file: &Option<String>) -> Option<String> {
+fn draw_file_tree(ui: &mut egui::Ui, path: &std::path::Path, current_file: &Option<String>) -> Option<(String, bool)> {
     let mut clicked_file = None;
     
     if let Ok(entries) = std::fs::read_dir(path) {
@@ -401,8 +425,14 @@ fn draw_file_tree(ui: &mut egui::Ui, path: &std::path::Path, current_file: &Opti
                     let path_str = entry_path.to_string_lossy().to_string();
                     let is_selected = current_file.as_ref().map_or(false, |f| f == &path_str);
                     
-                    if ui.selectable_label(is_selected, format!("🎵 {}", file_name)).clicked() {
-                        clicked_file = Some(path_str);
+                    let response = ui.selectable_label(is_selected, format!("🎵 {}", file_name));
+
+                    // Одинарный клик выбирает трек и загружает его на паузе.
+                    // Двойной клик сразу запускает воспроизведение.
+                    if response.double_clicked() {
+                        clicked_file = Some((path_str, true));
+                    } else if response.clicked() {
+                        clicked_file = Some((path_str, false));
                     }
                 }
             }
@@ -600,8 +630,10 @@ impl eframe::App for MusicPlayerApp {
                 ui.add_space(5.0);
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    if let Some(clicked_path) = draw_file_tree(ui, &self.music_dir, &self.current_file_path) {
-                        self.load_and_play(clicked_path, false);
+                    if let Some((clicked_path, auto_play)) =
+                        draw_file_tree(ui, &self.music_dir, &self.current_file_path)
+                    {
+                        self.load_and_play(clicked_path, auto_play);
                     }
                 });
             });
@@ -673,17 +705,21 @@ impl eframe::App for MusicPlayerApp {
                     egui::vec2(controls_width, 120.0),
                     egui::Layout::top_down(egui::Align::Center), 
                     |ui| {
-                        // ВЕРХНИЙ РЯД: Громкость (слева), Play (по центру)
+                        // ВЕРХНИЙ РЯД: Громкость слева и три одинаковые кнопки по центру.
                         ui.horizontal(|ui| {
-                            let play_btn_size = 65.0; 
+                            let play_btn_size = 65.0;
                             let row_width = ui.available_width();
-                            let side_width = (row_width - play_btn_size) / 2.0; 
+                            let item_spacing = ui.spacing().item_spacing.x;
+                            // Между пятью элементами ряда будет четыре промежутка.
+                            let side_width = (row_width - play_btn_size * 3.0 - item_spacing * 4.0)
+                                .max(0.0) / 2.0;
 
-                            // Левая часть: Громкость
+                            // Левая часть: громкость.
                             ui.allocate_ui(egui::vec2(side_width, play_btn_size), |ui| {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let mut vol = self.volume;
-                                    ui.spacing_mut().slider_width = 70.0;
+                                    // Подстраиваем ширину ползунка под место слева от кнопок.
+                                    ui.spacing_mut().slider_width = (side_width - 38.0).clamp(35.0, 70.0);
                                     if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).changed() {
                                         self.volume = vol;
                                         if let Some(sink) = &self.sink {
@@ -694,8 +730,17 @@ impl eframe::App for MusicPlayerApp {
                                 });
                             });
 
-                            // Центральная часть: Кнопка Play (ТВОЙ СИМВОЛ "ΙΙ")
-                            let play_icon = if self.is_playing { "ΙΙ" } else { "▶" }; 
+                            // Перемотка назад на 10 секунд.
+                            let rewind_button = egui::Button::new(
+                                egui::RichText::new("Ι◀").size(36.0)
+                            )
+                            .min_size(egui::vec2(play_btn_size, play_btn_size));
+                            if ui.add(rewind_button).clicked() {
+                                self.seek_by(-10.0);
+                            }
+
+                            // Центральная кнопка Play / Pause.
+                            let play_icon = if self.is_playing { "ΙΙ" } else { "▶" };
                             let play_button = egui::Button::new(egui::RichText::new(play_icon).size(36.0))
                                 .min_size(egui::vec2(play_btn_size, play_btn_size));
 
@@ -711,7 +756,16 @@ impl eframe::App for MusicPlayerApp {
                                 }
                             }
 
-                            // Правая часть: Пустое место
+                            // Перемотка вперёд на 10 секунд.
+                            let forward_button = egui::Button::new(
+                                egui::RichText::new("▶Ι").size(36.0)
+                            )
+                            .min_size(egui::vec2(play_btn_size, play_btn_size));
+                            if ui.add(forward_button).clicked() {
+                                self.seek_by(10.0);
+                            }
+
+                            // Правая часть сохраняет симметрию расположения кнопок.
                             ui.allocate_space(egui::vec2(side_width, play_btn_size));
                         });
 
