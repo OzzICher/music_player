@@ -5,6 +5,7 @@ use rodio::{Decoder, OutputStream, Sink, Source};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::{Read, Write};
 
 enum PlayerEvent {
     TrackChanged {
@@ -30,6 +31,10 @@ enum UpdateState {
     Installing,
     Message(String),
 }
+#[derive(Clone, Copy)]
+enum SoundEvent {
+    UpdatesOpened,
+}
 
 struct MusicPlayerApp {
     current_file_path: Option<String>,
@@ -49,10 +54,18 @@ struct MusicPlayerApp {
     update_event_tx: mpsc::Sender<UpdateEvent>,
     update_event_rx: mpsc::Receiver<UpdateEvent>,
     update_state: UpdateState,
+    settings_open: bool,
+    additional_sounds: bool,
+    sound_volume: f32,
+    selected_sound_pack: String,
+    soundpacks: Vec<String>,
+    soundpack_import_message: Option<String>,
+    updates_open: bool,
 }
 
 impl MusicPlayerApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        ensure_default_soundpack();
         let mut fonts = egui::FontDefinitions::default();
 
         // Шрифты
@@ -67,6 +80,9 @@ impl MusicPlayerApp {
             fonts.families.get_mut(&egui::FontFamily::Monospace).unwrap().push("msgothic".to_owned());
         }
         cc.egui_ctx.set_fonts(fonts);
+        cc.egui_ctx.style_mut(|style| {
+    style.visuals.indent_has_left_vline = false;
+});
 
         let _stream = rodio::OutputStreamBuilder::open_default_stream().expect("Не удалось открыть аудио-устройство");
 
@@ -88,6 +104,11 @@ impl MusicPlayerApp {
         let track_generation = Arc::new(AtomicU64::new(0));
         let track_gate = Arc::new(Mutex::new(()));
         let (update_event_tx, update_event_rx) = mpsc::channel();
+        let additional_sounds = load_additional_sounds();
+        let sound_volume = load_sound_volume();
+        let soundpacks = available_soundpacks();
+
+        let selected_sound_pack = load_selected_sound_pack(&soundpacks);
 
         let mut app = Self {
             current_file_path: None,
@@ -111,7 +132,15 @@ impl MusicPlayerApp {
             } else {
                 UpdateState::Checking
             },
+            settings_open: false,
+            additional_sounds,
+            sound_volume,
+            selected_sound_pack,
+            soundpacks,
+            soundpack_import_message: None,
+            updates_open: false,
         };
+        
 
         // В обычной (release) версии проверяем обновления не чаще одного раза в сутки.
         if !cfg!(debug_assertions) && should_check_updates_today() {
@@ -152,6 +181,69 @@ impl MusicPlayerApp {
             let _ = tx.send(UpdateEvent::InstallFinished(result));
         });
     }
+
+
+
+
+        fn play_sound(&self, event: SoundEvent) {
+            // Обычное воспроизведение учитывает настройку пользователя.
+            if !self.additional_sounds {
+                return;
+            }
+
+            self.play_sound_file(event);
+        }
+
+        // Предпрослушивание работает даже при выключенных доп. звуках.
+        fn preview_sound(&self, event: SoundEvent) {
+            self.play_sound_file(event);
+        }
+
+        // Общая функция воспроизведения звука.
+        fn play_sound_file(&self, event: SoundEvent) {
+
+            let file_name = match event {
+                SoundEvent::UpdatesOpened => "pda.mp3",
+            };
+
+            let Some(soundpacks_path) = soundpacks_dir() else {
+                return;
+            };
+
+            let sound_path = soundpacks_path
+                .join(&self.selected_sound_pack)
+                .join(file_name);
+
+            if !sound_path.is_file() {
+                return;
+            }
+
+            let audio_data = match std::fs::read(&sound_path) {
+                Ok(data) => data,
+                Err(error) => {
+                    eprintln!("Ошибка загрузки звука: {error}");
+                    return;
+                }
+            };
+
+    let cursor = std::io::Cursor::new(audio_data);
+
+    let source = match Decoder::new_mp3(cursor) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("Ошибка декодирования звука: {error}");
+            return;
+        }
+    };
+
+    let sound_sink = Sink::connect_new(self._stream.mixer());
+
+    // Используем громкость из настроек.
+    sound_sink.set_volume(self.sound_volume);
+
+    sound_sink.append(source);
+    sound_sink.detach();
+}
 
     fn load_and_play(&mut self, path: String, auto_play: bool) {
         // Сначала отменяем старый фоновый поток и останавливаем старый трек.
@@ -397,6 +489,580 @@ fn should_check_updates_today() -> bool {
     true
 }
 
+fn user_settings_path() -> Option<std::path::PathBuf> {
+    let mut path = dirs::config_dir()?;
+    path.push("music_player");
+    path.push("settings.txt");
+    Some(path)
+}
+
+// Возвращает путь к папке со всеми звуковыми наборами.
+fn soundpacks_dir() -> Option<std::path::PathBuf> {
+    let mut path = dirs::config_dir()?;
+    path.push("music_player");
+    path.push("soundpacks");
+    Some(path)
+}
+
+// Создаёт встроенный набор Default при первом запуске.
+fn ensure_default_soundpack() {
+    let Some(soundpacks_path) = soundpacks_dir() else {
+        eprintln!("Не удалось определить папку AppData.");
+        return;
+    };
+
+    let default_path = soundpacks_path.join("Default");
+
+    // Создаём папку, если её ещё нет.
+    if let Err(error) = std::fs::create_dir_all(&default_path) {
+        eprintln!("Не удалось создать Default: {error}");
+        return;
+    }
+
+    let pda_path = default_path.join("pda.mp3");
+
+    // Копируем встроенный звук только при отсутствии файла.
+    if !pda_path.exists() {
+        let embedded_sound = include_bytes!("../assets/pda.mp3");
+
+        if let Err(error) = std::fs::write(&pda_path, embedded_sound) {
+            eprintln!("Не удалось установить звук КПК: {error}");
+        }
+    }
+}
+
+// Получаем список всех доступных звуковых наборов.
+fn available_soundpacks() -> Vec<String> {
+    let Some(path) = soundpacks_dir() else {
+        return vec!["Default".to_string()];
+    };
+
+    let mut packs = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    packs.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    // Сортируем названия по алфавиту.
+    packs.sort_by_key(|name| name.to_lowercase());
+
+    if !packs.iter().any(|name| name == "Default") {
+        packs.push("Default".to_string());
+    }
+
+    packs
+}
+
+fn import_soundpack_zip(
+    zip_path: &std::path::Path,
+) -> Result<String, String> {
+
+    const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 64;
+
+    // Имена файлов, которые понимает наша звуковая система.
+    // Некоторые из них пока ещё не подключены к событиям.
+    const ALLOWED_FILES: &[&str] = &[
+        "pda.mp3",
+        "play.mp3",
+        "pause.mp3",
+        "next.mp3",
+        "previous.mp3",
+        "update_available.mp3",
+        "update_installed.mp3",
+        "startup.mp3",
+    ];
+
+    // Получаем название набора из имени ZIP.
+    let raw_name = zip_path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .ok_or("Не удалось определить название набора.")?;
+
+    let pack_name = raw_name
+        .trim()
+        .trim_end_matches(|c| c == ' ' || c == '.')
+        .to_string();
+
+    // Проверяем название, чтобы оно было безопасным для Windows.
+    if pack_name.is_empty()
+        || pack_name.chars().count() > 40
+        || pack_name.starts_with('.')
+        || !pack_name.chars().all(|c| {
+            c.is_alphanumeric()
+                || c == ' '
+                || c == '_'
+                || c == '-'
+                || c == '.'
+        })
+    {
+        return Err(
+            "Название набора содержит недопустимые символы.".to_string()
+        );
+    }
+
+    let upper_name = pack_name.to_ascii_uppercase();
+
+    let reserved_name = matches!(
+        upper_name.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        upper_name.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5"
+                    | "6" | "7" | "8" | "9"
+            )
+        })
+    });
+
+    if reserved_name {
+        return Err("Это название зарезервировано Windows.".to_string());
+    }
+
+    // Получаем папку со всеми наборами.
+    let base_dir = soundpacks_dir()
+        .ok_or("Не удалось определить папку AppData.")?;
+
+    std::fs::create_dir_all(&base_dir)
+        .map_err(|e| format!("Не удалось создать папку наборов: {e}"))?;
+
+    let final_dir = base_dir.join(&pack_name);
+
+    // Запрещаем перезапись существующего набора.
+    if final_dir.exists() {
+        return Err(format!(
+            "Набор «{pack_name}» уже существует."
+        ));
+    }
+
+    // Временная папка. В неё попадут файлы до завершения импорта.
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    let staging_dir = base_dir.join(format!(
+        ".import-{}-{}",
+        std::process::id(),
+        nonce
+    ));
+
+    std::fs::create_dir(&staging_dir)
+        .map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
+
+    // Весь импорт выполняем во временной папке.
+    let import_result = (|| -> Result<usize, String> {
+
+        let archive_file = std::fs::File::open(zip_path)
+            .map_err(|e| format!("Не удалось открыть ZIP: {e}"))?;
+
+        let mut archive = zip::ZipArchive::new(archive_file)
+            .map_err(|e| format!("Повреждённый или неподдерживаемый ZIP: {e}"))?;
+
+        if archive.is_empty() {
+            return Err("ZIP-архив пуст.".to_string());
+        }
+
+        if archive.len() > MAX_ENTRIES {
+            return Err("В архиве слишком много файлов.".to_string());
+        }
+
+        let mut imported_count = 0usize;
+        let mut total_bytes = 0u64;
+
+        let mut seen_files = std::collections::HashSet::new();
+
+        // Запоминаем структуру ZIP:
+        // файлы должны находиться в корне или в одной общей папке.
+        let mut archive_layout: Option<bool> = None;
+        let mut wrapper_folder: Option<String> = None;
+
+        for index in 0..archive.len() {
+
+            let entry = archive.by_index(index)
+                .map_err(|e| format!("Ошибка чтения записи ZIP: {e}"))?;
+
+            // Символические ссылки запрещены.
+            if entry.is_symlink() {
+                return Err("Архив содержит запрещённую символическую ссылку.".to_string());
+            }
+
+            // Проверяем безопасность пути ещё до работы с файлом.
+            let entry_path = entry.enclosed_name()
+                .ok_or("В архиве обнаружен небезопасный путь.")?;
+
+            // Папки не распаковываем.
+            if entry.is_dir() {
+                continue;
+            }
+
+            if !entry.is_file() {
+                return Err("Архив содержит неподдерживаемый тип записи.".to_string());
+            }
+
+            let file_name = entry_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Не удалось прочитать имя файла.")?;
+
+            let normalized_name = file_name.to_ascii_lowercase();
+
+            // Неизвестные файлы просто пропускаем.
+            if !ALLOWED_FILES.contains(&normalized_name.as_str()) {
+                continue;
+            }
+
+            // Разрешаем только корень ZIP или одну общую папку.
+            let depth = entry_path.components().count();
+
+            match depth {
+                1 => {
+                    if archive_layout == Some(true) {
+                        return Err("В архиве смешаны разные структуры папок.".to_string());
+                    }
+
+                    archive_layout = Some(false);
+                }
+
+                2 => {
+                    if archive_layout == Some(false) {
+                        return Err("В архиве смешаны разные структуры папок.".to_string());
+                    }
+
+                    archive_layout = Some(true);
+
+                    let root = entry_path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|name| name.to_str())
+                        .ok_or("Некорректная структура папок в ZIP.")?;
+
+                    if wrapper_folder
+                        .as_deref()
+                        .is_some_and(|previous| previous != root)
+                    {
+                        return Err("В архиве найдено несколько корневых папок.".to_string());
+                    }
+
+                    wrapper_folder = Some(root.to_string());
+                }
+
+                _ => {
+                    return Err(
+                        "Звуки должны лежать в корне архива или одной общей папке.".to_string()
+                    );
+                }
+            }
+
+            if entry.encrypted() {
+                return Err("Зашифрованные файлы не поддерживаются.".to_string());
+            }
+
+            // Проверяем размер до распаковки.
+            if entry.size() > MAX_FILE_BYTES {
+                return Err(format!("Файл {file_name} слишком большой."));
+            }
+
+            if seen_files.contains(&normalized_name) {
+                return Err(format!("Файл {file_name} встречается в архиве несколько раз."));
+            }
+
+            // Не позволяем распаковать слишком много данных.
+            let mut data = Vec::new();
+
+            let mut limited_reader = entry.take(MAX_FILE_BYTES + 1);
+
+            limited_reader
+                .read_to_end(&mut data)
+                .map_err(|e| format!("Ошибка чтения {file_name}: {e}"))?;
+
+            if data.len() as u64 > MAX_FILE_BYTES {
+                return Err(format!("Файл {file_name} превышает лимит размера."));
+            }
+
+            total_bytes += data.len() as u64;
+
+            if total_bytes > MAX_TOTAL_BYTES {
+                return Err("Общий размер звукового набора превышает 50 МБ.".to_string());
+            }
+
+            // Проверяем, что файл действительно можно декодировать как MP3.
+            Decoder::new_mp3(std::io::Cursor::new(data.clone()))
+                .map_err(|e| format!("{file_name} не является корректным MP3: {e}"))?;
+
+            // Записываем файл под стандартным именем.
+            let destination = staging_dir.join(&normalized_name);
+
+            std::fs::write(&destination, &data)
+                .map_err(|e| format!("Не удалось сохранить {file_name}: {e}"))?;
+
+            seen_files.insert(normalized_name);
+            imported_count += 1;
+        }
+
+        if imported_count == 0 {
+            return Err(
+                "В архиве нет поддерживаемых MP3-файлов.".to_string()
+            );
+        }
+
+        Ok(imported_count)
+    })();
+
+    // Если импорт не удался, удаляем временную папку.
+    match import_result {
+        Ok(_count) => {
+            std::fs::rename(&staging_dir, &final_dir)
+                .map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    format!("Не удалось установить набор: {e}")
+                })?;
+
+            Ok(pack_name)
+        }
+
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            Err(error)
+        }
+    }
+}
+
+fn export_soundpack_zip(
+    pack_name: &str,
+    zip_path: &std::path::Path,
+) -> Result<usize, String> {
+
+    const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+
+    // Только поддерживаемые звуковые файлы.
+    const ALLOWED_FILES: &[&str] = &[
+        "pda.mp3",
+        "play.mp3",
+        "pause.mp3",
+        "next.mp3",
+        "previous.mp3",
+        "update_available.mp3",
+        "update_installed.mp3",
+        "startup.mp3",
+    ];
+
+    // Проверяем название набора.
+    let mut components = std::path::Path::new(pack_name).components();
+
+    if !matches!(
+        components.next(),
+        Some(std::path::Component::Normal(_))
+    ) || components.next().is_some() {
+        return Err("Некорректное название набора.".to_string());
+    }
+
+    // Находим папку выбранного набора.
+    let base_dir = soundpacks_dir()
+        .ok_or("Не удалось определить папку звуковых наборов.")?;
+
+    let pack_dir = base_dir.join(pack_name);
+
+    if !pack_dir.is_dir() {
+        return Err("Папка звукового набора не найдена.".to_string());
+    }
+
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    // Собираем только известные MP3-файлы.
+    for file_name in ALLOWED_FILES {
+        let source_path = pack_dir.join(file_name);
+
+        let metadata = match std::fs::symlink_metadata(&source_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!("Ошибка чтения файла: {error}"));
+            }
+        };
+
+        // Не экспортируем символические ссылки.
+        if metadata.file_type().is_symlink() {
+            return Err(format!("Файл {file_name} является ссылкой."));
+        }
+
+        if !metadata.is_file() {
+            continue;
+        }
+
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(format!("Файл {file_name} слишком большой."));
+        }
+
+        let data = std::fs::read(&source_path)
+            .map_err(|e| format!("Не удалось прочитать {file_name}: {e}"))?;
+
+        total_bytes += data.len() as u64;
+
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err("Общий размер набора превышает 50 МБ.".to_string());
+        }
+
+        // Проверяем, что содержимое действительно является MP3.
+        Decoder::new_mp3(std::io::Cursor::new(data.clone()))
+            .map_err(|e| format!("Некорректный MP3-файл {file_name}: {e}"))?;
+
+        files.push((file_name.to_string(), data));
+    }
+
+    if files.is_empty() {
+        return Err("В наборе нет доступных звуков для экспорта.".to_string());
+    }
+
+    // Создаём ZIP.
+    let output_file = std::fs::File::create(zip_path)
+        .map_err(|e| format!("Не удалось создать ZIP: {e}"))?;
+
+    let mut archive = zip::ZipWriter::new(output_file);
+
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+
+    for (name, data) in &files {
+        archive.start_file(name, options)
+            .map_err(|e| format!("Ошибка создания ZIP: {e}"))?;
+
+        archive.write_all(data)
+            .map_err(|e| format!("Ошибка записи {name}: {e}"))?;
+    }
+
+    archive.finish()
+        .map_err(|e| format!("Не удалось завершить ZIP: {e}"))?;
+
+    Ok(files.len())
+}
+
+// Загружаем последний выбранный набор.
+fn load_selected_sound_pack(available: &[String]) -> String {
+    let selected = user_settings_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|contents| {
+            contents.lines().find_map(|line| {
+                line.strip_prefix("sound_pack=")
+                    .map(|value| value.trim().to_string())
+            })
+        })
+        .unwrap_or_else(|| "Default".to_string());
+
+    // Не используем сохранённый набор, если его папки больше нет.
+    if available.contains(&selected) {
+        selected
+    } else {
+        "Default".to_string()
+    }
+}
+
+
+
+// Загружаем сохранённое значение.
+fn load_additional_sounds() -> bool {
+    let Some(path) = user_settings_path() else {
+        return true;
+    };
+
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return true;
+    };
+
+    for line in contents.lines() {
+        if let Some(value) = line.strip_prefix("additional_sounds=") {
+            return value.trim() != "false";
+        }
+    }
+
+    // По умолчанию дополнительные звуки включены.
+    true
+}
+
+fn load_sound_volume() -> f32 {
+    let Some(path) = user_settings_path() else {
+        return 0.10;
+    };
+
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return 0.10;
+    };
+
+    for line in contents.lines() {
+        if let Some(value) = line.strip_prefix("sound_volume=") {
+            if let Ok(volume) = value.trim().parse::<f32>() {
+                return volume.clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    // Громкость по умолчанию — 10%.
+    0.10
+}
+
+
+
+// Универсальное сохранение отдельного параметра.
+fn save_setting_value(key: &str, value: &str) {
+    let Some(path) = user_settings_path() else {
+        return;
+    };
+
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!("Ошибка создания папки настроек: {error}");
+            return;
+        }
+    }
+
+    // Читаем уже существующие настройки.
+    let prefix = format!("{key}=");
+
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.starts_with(&prefix))
+        .map(str::to_string)
+        .collect();
+
+    // Обновляем только нужную строку.
+    lines.push(format!("{key}={value}"));
+
+    let mut contents = lines.join("\n");
+    contents.push('\n');
+
+    if let Err(error) = std::fs::write(path, contents) {
+        eprintln!("Ошибка сохранения настроек: {error}");
+    }
+}
+
+// Сохранение переключателя дополнительных звуков.
+fn save_additional_sounds(enabled: bool) {
+    save_setting_value(
+        "additional_sounds",
+        if enabled { "true" } else { "false" },
+    );
+}
+
+// Сохранение выбранного набора.
+fn save_selected_sound_pack(name: &str) {
+    save_setting_value("sound_pack", name);
+}
+
+
+
 fn draw_file_tree(ui: &mut egui::Ui, path: &std::path::Path, current_file: &Option<String>) -> Option<(String, bool)> {
     let mut clicked_file = None;
     
@@ -496,15 +1162,12 @@ impl eframe::App for MusicPlayerApp {
         // --- ОБЩАЯ НИЖНЯЯ ПАНЕЛЬ (БЕГУЩАЯ СТРОКА И СЕССИЯ) ---
         egui::TopBottomPanel::bottom("global_bottom_panel")
             .exact_height(45.0) // Жестко задаем высоту
+            .show_separator_line(true)
             .show(ctx, |ui| {
                 // Получаем точные координаты нашей панели
                 let rect = ui.max_rect();
                 // Вычисляем точную середину экрана (так же, как для SidePanel)
                 let half_screen_width = ctx.screen_rect().width() / 2.0;
-
-                // Рисуем вертикальную линию ровно по центру
-                let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-                ui.painter().vline(half_screen_width, rect.y_range(), stroke);
 
                 // 1. ЛЕВАЯ ПОЛОВИНА (Бегущая строка)
                 let left_rect = egui::Rect::from_min_max(rect.min, egui::pos2(half_screen_width, rect.max.y));
@@ -556,13 +1219,28 @@ impl eframe::App for MusicPlayerApp {
 
         egui::SidePanel::left("left_panel")
             .resizable(false)
+            .show_separator_line(true)
             .exact_width(half_screen_width)
             .show(ctx, |ui| {
                 
                 // 2. ВЕРХНЯЯ ЧАСТЬ ПАНЕЛИ
                 ui.add_space(10.0);
-                ui.heading("Моя музыка");
-                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.heading("U ARE DREAMING");
+
+                    let spacer = (ui.available_width() - 30.0).max(0.0);
+                    ui.add_space(spacer);
+
+                    if ui.add_sized(
+                        egui::vec2(30.0, 28.0),
+                        egui::Button::new("⚙"),
+                    )
+                    .on_hover_text("Настройки")
+                    .clicked()
+                    {
+                        self.settings_open = true;
+                    }
+                });
 
                 if ui.button("➕ Открыть файл...").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
@@ -574,69 +1252,331 @@ impl eframe::App for MusicPlayerApp {
                     }
                 }
 
+                ui.add_space(10.0);
+                ui.label(format!("Папка: {}", self.music_dir.display()));
+                ui.add_space(5.0);
+
+
+
+
+
                 let mut check_update_clicked = false;
                 let mut install_update_clicked = false;
-                egui::CollapsingHeader::new("Обновления")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.label(format!("Установлена версия: {}", env!("CARGO_PKG_VERSION")));
 
-                        match &self.update_state {
-                            UpdateState::DisabledInDebug => {
-                                ui.label("Проверка обновлений доступна в release-сборке.");
-                            }
-                            UpdateState::Checking => {
-                                ui.label("Проверяю наличие обновлений...");
-                            }
-                            UpdateState::Available(version) => {
-                                ui.colored_label(
-                                    egui::Color32::GREEN,
-                                    format!("Доступна новая версия: {version}"),
-                                );
-                                if ui.button("Скачать и установить").clicked() {
-                                    install_update_clicked = true;
-                                }
-                            }
-                            UpdateState::UpToDate => {
-                                ui.label("Установлена последняя версия.");
-                            }
-                            UpdateState::Installing => {
-                                ui.label("Скачиваю и устанавливаю обновление...");
-                            }
-                            UpdateState::Message(message) => {
-                                ui.label(message);
-                            }
+                // Общая раскладка: обновления снизу, музыка над ними.
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+
+                    // 1. ЗАГОЛОВОК ОБНОВЛЕНИЙ — всегда внизу.
+                    let header_text = if self.updates_open {
+                        "▼ Обновления"
+                    } else {
+                        "▶ Обновления"
+                    };
+
+                    let header_width = ui.available_width();
+                    let header_height = ui.spacing().interact_size.y;
+
+                    let header_response = ui.allocate_ui_with_layout(
+                        egui::vec2(header_width, header_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Button::new(header_text)
+                                    .min_size(egui::vec2(header_width, header_height))
+                            )
+                        },
+                    );
+
+                    if header_response.inner.clicked() {
+                        self.updates_open = !self.updates_open;
+
+                        // Проигрываем звук только при открытии.
+                        if self.updates_open {
+                            self.play_sound(SoundEvent::UpdatesOpened);
                         }
+                    }
 
-                        if !cfg!(debug_assertions)
-                            && !matches!(&self.update_state, UpdateState::Checking | UpdateState::Installing)
-                        {
-                            if ui.button("Проверить обновления").clicked() {
-                                check_update_clicked = true;
-                            }
-                        }
-                    });
+                    // 2. АНИМАЦИЯ РАСКРЫТИЯ.
+                    let animation_id = ui.make_persistent_id("updates_height_animation");
+                    let openness = ui.ctx().animate_bool(animation_id, self.updates_open);
 
+                    // Максимум 100 единиц, но оставляем минимум 90 единиц музыке.
+                    let max_body_height = 100.0_f32
+                        .min((ui.available_height() - 90.0).max(0.0));
+
+                    let body_height = max_body_height * openness;
+
+                    // 3. САМО СОДЕРЖИМОЕ ОБНОВЛЕНИЙ.
+                    // Реально резервируем место, а не просто ограничиваем отрисовку.
+                    if body_height > 1.0 {
+                        let body_width = ui.available_width();
+
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(body_width, body_height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+
+                                egui::ScrollArea::vertical()
+                                    .max_height(body_height)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+
+                                        ui.label(format!(
+                                            "Установлена версия: {}",
+                                            env!("CARGO_PKG_VERSION")
+                                        ));
+
+                                        match &self.update_state {
+                                            UpdateState::DisabledInDebug => {
+                                                ui.label("Проверка обновлений доступна в release-сборке.");
+                                            }
+                                            UpdateState::Checking => {
+                                                ui.label("Проверяю наличие обновлений...");
+                                            }
+                                            UpdateState::Available(version) => {
+                                                ui.colored_label(
+                                                    egui::Color32::GREEN,
+                                                    format!("Доступна новая версия: {version}"),
+                                                );
+
+                                                if ui.button("Скачать и установить").clicked() {
+                                                    install_update_clicked = true;
+                                                }
+                                            }
+                                            UpdateState::UpToDate => {
+                                                ui.label("Установлена последняя версия.");
+                                            }
+                                            UpdateState::Installing => {
+                                                ui.label("Скачиваю и устанавливаю обновление...");
+                                            }
+                                            UpdateState::Message(message) => {
+                                                ui.label(message);
+                                            }
+                                        }
+
+                                        if !cfg!(debug_assertions)
+                                            && !matches!(
+                                                &self.update_state,
+                                                UpdateState::Checking | UpdateState::Installing
+                                            )
+                                        {
+                                            if ui.button("Проверить обновления").clicked() {
+                                                check_update_clicked = true;
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+                    }
+
+                    // 4. СПИСОК МУЗЫКИ — всё свободное пространство.
+                    let list_height = ui.available_height().max(0.0);
+
+                    egui::ScrollArea::vertical()
+                        .max_height(list_height)
+                        .min_scrolled_height(list_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+
+                            ui.with_layout(
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    if let Some((clicked_path, auto_play)) =
+                                        draw_file_tree(ui, &self.music_dir, &self.current_file_path)
+                                    {
+                                        self.load_and_play(clicked_path, auto_play);
+                                    }
+                                },
+                            );
+                        });
+                });
+
+
+                // 3. ОБРАБОТЧИКИ НАЖАТИЙ.
                 if check_update_clicked {
                     self.start_update_check();
                 }
+
                 if install_update_clicked {
                     self.start_update_install();
                 }
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.label(format!("Папка: {}", self.music_dir.display()));
-                ui.add_space(5.0);
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if let Some((clicked_path, auto_play)) =
-                        draw_file_tree(ui, &self.music_dir, &self.current_file_path)
-                    {
-                        self.load_and_play(clicked_path, auto_play);
+                    
+
+        });
+                    // ОКНО НАСТРОЕК
+            let mut settings_open = self.settings_open;
+
+            egui::Window::new("Настройки")
+                .open(&mut settings_open)
+                .resizable(false)
+                .collapsible(false)
+                .show(ctx, |ui| {
+
+                    ui.label("Звуки интерфейса:");
+
+                    let changed = ui.toggle_value(
+                        &mut self.additional_sounds,
+                        "Доп. звуки",
+                    );
+
+                    if changed.changed() {
+                        save_additional_sounds(self.additional_sounds);
                     }
-                });
+
+                    ui.add_space(10.0);
+
+                    ui.label("Громкость звуков интерфейса:");
+
+                    let mut volume = self.sound_volume;
+
+                    if ui.add(
+                        egui::Slider::new(&mut volume, 0.0..=1.0)
+                            .show_value(true)
+                            .step_by(0.01)
+                    ).changed() {
+                        self.sound_volume = volume;
+
+                        // Сохраняем громкость в settings.txt.
+                        save_setting_value(
+                            "sound_volume",
+                            &format!("{:.2}", volume),
+                        );
+                    }
+
+                    ui.add_space(5.0);
+
+                    // Кнопка предпрослушивания.
+                    if ui.button("🎧 ПРОВЕРКА ЗВУКА UI").clicked() {
+                        self.preview_sound(SoundEvent::UpdatesOpened);
+                    }
+
+
+                    ui.separator();
+
+                    ui.label("Звуковой набор:");
+
+                    // Копируем список, чтобы безопасно изменять выбранное поле.
+                    let soundpacks = self.soundpacks.clone();
+                    let mut pack_changed = false;
+
+                    egui::ComboBox::from_label("Выбранный набор")
+                        .selected_text(self.selected_sound_pack.clone())
+                        .show_ui(ui, |ui| {
+                            for pack in &soundpacks {
+                                if ui.selectable_value(
+                                    &mut self.selected_sound_pack,
+                                    pack.clone(),
+                                    pack.as_str(),
+                                ).changed() {
+                                    pack_changed = true;
+                                }
+                            }
+                        });
+
+                    // Сохраняем выбор только при его изменении.
+                    if pack_changed {
+                        save_selected_sound_pack(&self.selected_sound_pack);
+                    }
+
+                    // Позволяем обнаруживать новые папки без перезапуска плеера.
+                    if ui.button("Обновить список наборов").clicked() {
+                        self.soundpacks = available_soundpacks();
+
+                        // Если выбранный набор удалили, возвращаемся к Default.
+                        if !self.soundpacks.contains(&self.selected_sound_pack) {
+                            self.selected_sound_pack = "Default".to_string();
+                            save_selected_sound_pack(&self.selected_sound_pack);
+                        }
+                    }
+
+                        ui.separator();
+
+                        if ui.button("📦 Импортировать ZIP-набор").clicked() {
+
+                            // Открываем окно выбора ZIP-файла.
+                            if let Some(zip_path) = rfd::FileDialog::new()
+                                .add_filter("ZIP-архив", &["zip"])
+                                .pick_file()
+                            {
+                                // Передаём выбранный архив нашему импортёру.
+                                match import_soundpack_zip(&zip_path) {
+
+                                    // Если импорт успешен.
+                                    Ok(pack_name) => {
+
+                                        // Обновляем список доступных наборов.
+                                        self.soundpacks = available_soundpacks();
+
+                                        // Автоматически выбираем новый набор.
+                                        self.selected_sound_pack = pack_name.clone();
+
+                                        // Сохраняем выбор пользователя.
+                                        save_selected_sound_pack(&pack_name);
+
+                                        self.soundpack_import_message = Some(
+                                            format!("Набор «{}» успешно установлен!", pack_name)
+                                        );
+                                    }
+
+                                    // Если произошла ошибка.
+                                    Err(error) => {
+                                        self.soundpack_import_message = Some(
+                                            format!("Ошибка импорта: {}", error)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        ui.add_space(5.0);
+
+                        // Экспортируем выбранный звуковой набор.
+                        if ui.button("📤 Экспортировать выбранный набор").clicked() {
+
+                            let default_name = format!(
+                                "{}.zip",
+                                self.selected_sound_pack
+                            );
+
+                            // Предлагаем пользователю выбрать место сохранения.
+                            if let Some(save_path) = rfd::FileDialog::new()
+                                .add_filter("ZIP-архив", &["zip"])
+                                .set_file_name(&default_name)
+                                .save_file()
+                            {
+                                let pack_name = self.selected_sound_pack.clone();
+
+                                // Выполняем экспорт.
+                                self.soundpack_import_message =
+                                    Some(match export_soundpack_zip(&pack_name, &save_path) {
+
+                                        Ok(count) => {
+                                            format!(
+                                                "Набор «{}» экспортирован! Файлов: {}",
+                                                pack_name,
+                                                count
+                                            )
+                                        }
+
+                Err(error) => {
+                    format!("Ошибка экспорта: {}", error)
+                }
             });
+    }
+}
+
+                        // Показываем результат импорта.
+                        if let Some(message) = &self.soundpack_import_message {
+                            ui.label(message);
+                        }
+
+
+                });
+
+            self.settings_open = settings_open;
 
         // --- ПРАВАЯ ПАНЕЛЬ ---
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -671,7 +1611,7 @@ impl eframe::App for MusicPlayerApp {
                     egui::Color32::GRAY,
                 );
 
-                ui.add_space(30.0);
+                ui.add_space(27.5);
 
                 // Название и исполнитель
                 let mut track_title = "Название трека".to_string();
@@ -696,7 +1636,7 @@ impl eframe::App for MusicPlayerApp {
                 ui.label(egui::RichText::new(track_artist).color(egui::Color32::GRAY));
                 
                 // ТВОЙ ОТСТУП 70.0
-                ui.add_space(70.0); 
+                ui.add_space(55.0); 
 
                 // Элементы управления
                 let controls_width = (ui.available_width() * 0.8).min(500.0);
@@ -734,7 +1674,8 @@ impl eframe::App for MusicPlayerApp {
                             let rewind_button = egui::Button::new(
                                 egui::RichText::new("Ι◀").size(36.0)
                             )
-                            .min_size(egui::vec2(play_btn_size, play_btn_size));
+                            .min_size(egui::vec2(play_btn_size, play_btn_size))
+                            .rounding(egui::Rounding::ZERO);
                             if ui.add(rewind_button).clicked() {
                                 self.seek_by(-10.0);
                             }
@@ -742,7 +1683,8 @@ impl eframe::App for MusicPlayerApp {
                             // Центральная кнопка Play / Pause.
                             let play_icon = if self.is_playing { "ΙΙ" } else { "▶" };
                             let play_button = egui::Button::new(egui::RichText::new(play_icon).size(36.0))
-                                .min_size(egui::vec2(play_btn_size, play_btn_size));
+                                .min_size(egui::vec2(play_btn_size, play_btn_size))
+                                .rounding(egui::Rounding::ZERO);
 
                             if ui.add(play_button).clicked() {
                                 if let Some(sink) = &self.sink {
@@ -760,7 +1702,8 @@ impl eframe::App for MusicPlayerApp {
                             let forward_button = egui::Button::new(
                                 egui::RichText::new("▶Ι").size(36.0)
                             )
-                            .min_size(egui::vec2(play_btn_size, play_btn_size));
+                            .min_size(egui::vec2(play_btn_size, play_btn_size))
+                            .rounding(egui::Rounding::ZERO);
                             if ui.add(forward_button).clicked() {
                                 self.seek_by(10.0);
                             }
@@ -812,7 +1755,7 @@ impl eframe::App for MusicPlayerApp {
 
 fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 600.0]),
+        viewport: egui::ViewportBuilder::default().with_maximized(true),
         ..Default::default()
     };
     eframe::run_native(
