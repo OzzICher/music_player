@@ -1,4 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod library;
+mod media_tools;
+mod youtube;
 
 use eframe::egui;
 use rodio::{Decoder, OutputStream, Sink, Source};
@@ -22,6 +25,32 @@ enum UpdateEvent {
     CheckFinished(Result<Option<String>, String>),
     InstallFinished(Result<(), String>),
 }
+enum YouTubeSearchEvent {
+    Finished(Result<Vec<youtube::YouTubeTrack>, String>),
+}
+enum LibraryImportEvent {
+    Finished(library::ImportReport),
+
+    // Завершено перемещение файлов между плейлистами.
+    MoveFinished(Vec<(std::path::PathBuf, Result<std::path::PathBuf, String>)>),
+}
+enum MediaPrepareEvent {
+    Finished {
+        request_id: u64,
+        original_path: String,
+        auto_play: bool,
+        result: Result<std::path::PathBuf, String>,
+        thumbnail_path: Option<std::path::PathBuf>,
+    },
+
+    // Новый кадр для анимированной обложки.
+    ThumbnailFrameReady {
+        thumbnail_id: u64,
+        original_path: String,
+        frame_index: u64,
+        result: Result<std::path::PathBuf, String>,
+    },
+}
 
 enum UpdateState {
     DisabledInDebug,
@@ -40,6 +69,19 @@ enum LeftTab {
     MyMusic,
     OnlineSearch,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnlineSearchTab {
+    YouTube,
+    SoundCloudAudius,
+}
+// Состояние воспроизведения отдельного плейлиста.
+#[derive(Default)]
+struct PlaylistShuffleState {
+    enabled: bool,
+    queue: Vec<String>,
+}
+
+type PlaylistShuffleMap = Arc<Mutex<std::collections::HashMap<String, PlaylistShuffleState>>>;
 // Общие параметры оформления окон приложения.
 #[derive(Clone, Copy)]
 struct AppWindowStyle {
@@ -63,6 +105,9 @@ impl Default for AppWindowStyle {
 
 struct MusicPlayerApp {
     current_file_path: Option<String>,
+    // Композиции, выделенные пользователем в библиотеке.
+    selected_library_tracks: Vec<std::path::PathBuf>,
+    selection_anchor: Option<std::path::PathBuf>,
     sink: Option<Arc<Sink>>,
     current_position: f64,
     total_duration: f64,
@@ -71,11 +116,14 @@ struct MusicPlayerApp {
     music_dir: std::path::PathBuf,
     volume: f32,
     ticker_text: String,
+    ticker_event_rx: mpsc::Receiver<String>,
     total_listened: f64,
     track_event_tx: mpsc::Sender<PlayerEvent>,
     track_event_rx: mpsc::Receiver<PlayerEvent>,
     track_generation: Arc<AtomicU64>,
     track_gate: Arc<Mutex<()>>,
+    // Отдельный режим перемешивания для каждого плейлиста.
+    playlist_shuffle_states: PlaylistShuffleMap,
     update_event_tx: mpsc::Sender<UpdateEvent>,
     update_event_rx: mpsc::Receiver<UpdateEvent>,
     update_state: UpdateState,
@@ -87,6 +135,45 @@ struct MusicPlayerApp {
     soundpack_import_message: Option<String>,
     updates_open: bool,
     active_tab: LeftTab,
+    // Внутренние вкладки онлайн-поиска.
+    online_search_tab: OnlineSearchTab,
+    soundcloud_audius_query: String,
+
+    // Онлайн-поиск YouTube
+    youtube_search_query: String,
+    youtube_search_results: Vec<youtube::YouTubeTrack>,
+    youtube_search_loading: bool,
+    youtube_search_message: Option<String>,
+    selected_youtube_track_id: Option<String>,
+    current_online_track: Option<youtube::YouTubeTrack>,
+    // Подготовка локальных аудиофайлов.
+    media_prepare_event_tx: mpsc::Sender<MediaPrepareEvent>,
+    media_prepare_event_rx: mpsc::Receiver<MediaPrepareEvent>,
+    // Импорт файлов в музыкальную библиотеку.
+    library_import_event_tx: mpsc::Sender<LibraryImportEvent>,
+    library_import_event_rx: mpsc::Receiver<LibraryImportEvent>,
+    library_import_loading: bool,
+    library_import_message: Option<String>,
+    media_prepare_request_id: u64,
+    media_prepare_loading: bool,
+    media_prepare_message: Option<String>,
+    current_playback_temp: Option<std::path::PathBuf>,
+    // Обложка текущего локального видео.
+    // Динамические обложки MP4.
+    current_local_thumbnail: Option<egui::TextureHandle>,
+    next_local_thumbnail: Option<egui::TextureHandle>,
+
+    thumbnail_request_id: u64,
+    thumbnail_loading: bool,
+    thumbnail_next_frame_index: u64,
+
+    thumbnail_last_change_time: f64,
+    thumbnail_transition_started: Option<f64>,
+
+    thumbnail_was_minimized: bool,
+    youtube_search_event_tx: mpsc::Sender<YouTubeSearchEvent>,
+    youtube_search_event_rx: mpsc::Receiver<YouTubeSearchEvent>,
+
     window_style: AppWindowStyle,
 }
 
@@ -127,10 +214,19 @@ impl MusicPlayerApp {
                 .push("msgothic".to_owned());
         }
         cc.egui_ctx.set_fonts(fonts);
+        // Подключаем асинхронную загрузку изображений.
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         // Настраиваем тень окон.
         cc.egui_ctx.style_mut(|style| {
-            // Все окна с квадратными углами.
+            // Единый стиль: все углы острые.
             style.visuals.window_rounding = egui::Rounding::ZERO;
+            style.visuals.menu_rounding = egui::Rounding::ZERO;
+
+            style.visuals.widgets.noninteractive.rounding = egui::Rounding::ZERO;
+            style.visuals.widgets.inactive.rounding = egui::Rounding::ZERO;
+            style.visuals.widgets.hovered.rounding = egui::Rounding::ZERO;
+            style.visuals.widgets.active.rounding = egui::Rounding::ZERO;
+            style.visuals.widgets.open.rounding = egui::Rounding::ZERO;
 
             style.visuals.window_shadow = egui::epaint::Shadow::NONE;
         });
@@ -138,26 +234,52 @@ impl MusicPlayerApp {
         let _stream = rodio::OutputStreamBuilder::open_default_stream()
             .expect("Не удалось открыть аудио-устройство");
 
-        // Твой документ Google
+        // Загружаем текст бегущей строки в фоновом потоке.
         let doc_url = "https://docs.google.com/document/d/1OzwXUWevX2lR5hBnWlhTgPY5b12vYJXhVI7bpbp3nLk/export?format=txt";
 
-        let mut ticker_text = "Загрузка текста...".to_string();
-        if let Ok(resp) = reqwest::blocking::get(doc_url) {
-            if let Ok(text) = resp.text() {
-                if text.contains("<html") || text.contains("<!DOCTYPE") {
-                    ticker_text =
-                        "Ошибка: Документ не доступен публично. Включите доступ по ссылке!"
-                            .to_string();
-                } else {
-                    ticker_text = text.lines().collect::<Vec<_>>().join(" • ");
+        let ticker_text = "Загрузка текста...".to_string();
+
+        let (ticker_event_tx, ticker_event_rx) = mpsc::channel();
+
+        std::thread::spawn(move || {
+            let result = reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(6))
+                .build()
+                .and_then(|client| client.get(doc_url).send())
+                .and_then(|response| response.error_for_status())
+                .and_then(|response| response.text());
+
+            let new_text = match result {
+                Ok(text)
+                    if !text.trim().is_empty()
+                        && !text.to_lowercase().contains("<html")
+                        && !text.to_lowercase().contains("<!doctype") =>
+                {
+                    text.lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" • ")
                 }
-            }
-        }
+
+                Ok(_) => "Ошибка: документ недоступен или вернул пустой ответ.".to_string(),
+
+                Err(error) => {
+                    eprintln!("Ошибка загрузки бегущей строки: {error}");
+                    "Текст временно недоступен • U ARE DREAMING".to_string()
+                }
+            };
+
+            let _ = ticker_event_tx.send(new_text);
+        });
 
         let (track_event_tx, track_event_rx) = mpsc::channel();
         let track_generation = Arc::new(AtomicU64::new(0));
         let track_gate = Arc::new(Mutex::new(()));
         let (update_event_tx, update_event_rx) = mpsc::channel();
+        let (youtube_search_event_tx, youtube_search_event_rx) = mpsc::channel();
+        let (media_prepare_event_tx, media_prepare_event_rx) = mpsc::channel();
+        let (library_import_event_tx, library_import_event_rx) = mpsc::channel();
         let additional_sounds = load_additional_sounds();
         let sound_volume = load_sound_volume();
         let soundpacks = available_soundpacks();
@@ -166,6 +288,8 @@ impl MusicPlayerApp {
 
         let mut app = Self {
             current_file_path: None,
+            selected_library_tracks: Vec::new(),
+            selection_anchor: None,
             sink: None,
             current_position: 0.0,
             total_duration: 0.0,
@@ -174,11 +298,17 @@ impl MusicPlayerApp {
             music_dir: dirs::audio_dir().unwrap_or_else(|| std::path::PathBuf::from("C:\\")),
             volume: 1.0,
             ticker_text,
+            ticker_event_rx,
             total_listened: 0.0,
             track_event_tx,
             track_event_rx,
+            library_import_event_tx,
+            library_import_event_rx,
+            library_import_loading: false,
+            library_import_message: None,
             track_generation,
             track_gate,
+            playlist_shuffle_states: Arc::new(Mutex::new(std::collections::HashMap::new())),
             update_event_tx,
             update_event_rx,
             update_state: if cfg!(debug_assertions) {
@@ -195,6 +325,33 @@ impl MusicPlayerApp {
             soundpack_import_message: None,
             updates_open: false,
             active_tab: LeftTab::MyMusic,
+            online_search_tab: OnlineSearchTab::YouTube,
+            soundcloud_audius_query: String::new(),
+            youtube_search_query: String::new(),
+            youtube_search_results: Vec::new(),
+            youtube_search_loading: false,
+            youtube_search_message: None,
+            youtube_search_event_tx,
+            youtube_search_event_rx,
+            selected_youtube_track_id: None,
+            current_online_track: None,
+            media_prepare_event_tx,
+            media_prepare_event_rx,
+            media_prepare_request_id: 0,
+            media_prepare_loading: false,
+            media_prepare_message: None,
+            current_playback_temp: None,
+            current_local_thumbnail: None,
+            next_local_thumbnail: None,
+
+            thumbnail_request_id: 0,
+            thumbnail_loading: false,
+            thumbnail_next_frame_index: 1,
+
+            thumbnail_last_change_time: 0.0,
+            thumbnail_transition_started: None,
+
+            thumbnail_was_minimized: false,
         };
 
         // В обычной (release) версии проверяем обновления не чаще одного раза в сутки.
@@ -207,6 +364,106 @@ impl MusicPlayerApp {
         }
 
         app
+    }
+
+    fn start_library_import(
+        &mut self,
+        sources: Vec<std::path::PathBuf>,
+        destination: std::path::PathBuf,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+
+        if self.library_import_loading {
+            self.library_import_message =
+                Some("Дождитесь окончания предыдущего импорта.".to_string());
+            return;
+        }
+
+        self.library_import_loading = true;
+        self.library_import_message = None;
+
+        let tx = self.library_import_event_tx.clone();
+
+        // Копирование выполняется в отдельном потоке.
+        std::thread::spawn(move || {
+            let report = library::copy_files_into_folder(sources, destination);
+
+            let _ = tx.send(LibraryImportEvent::Finished(report));
+        });
+    }
+    fn start_library_move(
+        &mut self,
+        sources: Vec<std::path::PathBuf>,
+        destination: std::path::PathBuf,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+
+        if self.library_import_loading {
+            self.library_import_message =
+                Some("Дождитесь завершения предыдущей операции.".to_string());
+            return;
+        }
+        self.library_import_loading = true;
+        self.library_import_message = None;
+
+        let tx = self.library_import_event_tx.clone();
+
+        // Файлы перемещаются в отдельном потоке.
+        std::thread::spawn(move || {
+            let results = sources
+                .into_iter()
+                .map(|source| {
+                    let result = library::move_file_into_folder(&source, &destination);
+
+                    (source, result)
+                })
+                .collect();
+
+            let _ = tx.send(LibraryImportEvent::MoveFinished(results));
+        });
+    }
+
+    fn start_youtube_search(&mut self) {
+        let query = self.youtube_search_query.trim().to_string();
+
+        if query.is_empty() || self.youtube_search_loading {
+            return;
+        }
+
+        // Очищаем предыдущие результаты.
+        self.youtube_search_results.clear();
+        self.selected_youtube_track_id = None;
+        self.youtube_search_message = None;
+        self.youtube_search_loading = true;
+
+        // Находим yt-dlp в пользовательской папке приложения.
+        let app_data = match std::env::var_os("APPDATA") {
+            Some(path) => std::path::PathBuf::from(path),
+            None => {
+                self.youtube_search_loading = false;
+                self.youtube_search_message = Some("Не удалось найти папку AppData.".to_string());
+                return;
+            }
+        };
+
+        let yt_dlp_path = app_data
+            .join("music_player")
+            .join("tools")
+            .join("yt-dlp.exe");
+
+        let tx = self.youtube_search_event_tx.clone();
+
+        // Выполняем поиск в отдельном потоке,
+        // чтобы интерфейс не зависал.
+        std::thread::spawn(move || {
+            let result = youtube::search_youtube(&query, 5, &yt_dlp_path);
+
+            let _ = tx.send(YouTubeSearchEvent::Finished(result));
+        });
     }
 
     fn start_update_check(&mut self) {
@@ -297,44 +554,154 @@ impl MusicPlayerApp {
     }
 
     fn load_and_play(&mut self, path: String, auto_play: bool) {
-        // Сначала отменяем старый фоновый поток и останавливаем старый трек.
+        // Каждая новая команда отменяет устаревшие результаты
+        // предыдущих конвертаций.
+        self.media_prepare_request_id = self.media_prepare_request_id.wrapping_add(1);
+
+        let request_id = self.media_prepare_request_id;
+
+        self.media_prepare_loading = false;
+        self.media_prepare_message = None;
+
+        let is_mp4 = std::path::Path::new(&path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+
+        if is_mp4 {
+            self.media_prepare_loading = true;
+
+            let tx = self.media_prepare_event_tx.clone();
+
+            // FFmpeg работает в отдельном потоке.
+            // Существующая музыка продолжает играть во время подготовки.
+            std::thread::spawn(move || {
+                let input_path = std::path::Path::new(&path);
+
+                // Обложка — дополнительная функция.
+                // Если её не получилось получить, аудио всё равно конвертируем.
+                let thumbnail_path = media_tools::extract_video_thumbnail(input_path).ok();
+
+                let result = media_tools::convert_to_wav(input_path);
+
+                let _ = tx.send(MediaPrepareEvent::Finished {
+                    request_id,
+                    original_path: path,
+                    auto_play,
+                    result,
+                    thumbnail_path,
+                });
+            });
+
+            return;
+        }
+
+        // Остальные форматы открываем обычным способом.
+        let playback_path = std::path::PathBuf::from(&path);
+
+        self.load_prepared_and_play(path, playback_path, None, auto_play);
+    }
+
+    // Запускает уже подготовленный аудиофайл.
+    fn load_prepared_and_play(
+        &mut self,
+        original_path: String,
+        playback_path: std::path::PathBuf,
+        temp_path: Option<std::path::PathBuf>,
+        auto_play: bool,
+    ) {
+        let was_converted = temp_path.is_some();
+        let file = match std::fs::File::open(&playback_path) {
+            Ok(file) => file,
+            Err(error) => {
+                if let Some(path) = temp_path {
+                    let _ = std::fs::remove_file(path);
+                }
+
+                self.media_prepare_message = Some(format!("Ошибка открытия аудио: {error}"));
+                return;
+            }
+        };
+
+        let len = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+
+        let is_m4a = playback_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"));
+
+        let mut decoder_builder = Decoder::builder()
+            .with_data(file)
+            .with_byte_len(len)
+            .with_seekable(true);
+
+        if is_m4a {
+            decoder_builder = decoder_builder.with_mime_type("audio/mp4");
+        }
+
+        let source = match decoder_builder.build() {
+            Ok(source) => source,
+            Err(error) => {
+                if let Some(path) = temp_path {
+                    let _ = std::fs::remove_file(path);
+                }
+
+                self.media_prepare_message = Some(format!("Ошибка декодирования: {error}"));
+                return;
+            }
+        };
+
+        let duration = source
+            .total_duration()
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+
+        // Останавливаем старый трек только после успешной подготовки
+        // нового.
         let generation;
+
         {
             let _guard = self.track_gate.lock().unwrap();
+
             generation = self.track_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
             if let Some(sink) = &self.sink {
                 sink.stop();
             }
         }
 
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("Ошибка открытия файла: {}", e);
-                return;
-            }
+        // Убираем временный WAV предыдущей композиции.
+        if let Some(old_temp) = self.current_playback_temp.take() {
+            let _ = std::fs::remove_file(old_temp);
+        }
+
+        self.current_playback_temp = temp_path;
+        self.current_online_track = None;
+        // При успешной загрузке обычного локального файла
+        // старая обложка от предыдущего MP4 больше не нужна.
+        self.current_local_thumbnail = None;
+        // Начинаем новую последовательность кадров.
+        self.thumbnail_request_id = self.thumbnail_request_id.wrapping_add(1);
+
+        self.thumbnail_loading = false;
+        self.next_local_thumbnail = None;
+
+        self.thumbnail_next_frame_index = 1;
+        self.thumbnail_transition_started = None;
+        self.thumbnail_last_change_time = 0.0;
+        self.media_prepare_message = if was_converted {
+            Some(if auto_play {
+                "Готово! Аудио подготовлено и воспроизводится.".to_string()
+            } else {
+                "Конвертация завершена! Нажми Play, чтобы слушать.".to_string()
+            })
+        } else {
+            None
         };
 
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let source = match Decoder::builder()
-            .with_data(file)
-            .with_byte_len(len)
-            .with_seekable(true)
-            .build()
-        {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Ошибка декодирования: {}", e);
-                return;
-            }
-        };
+        self.total_duration = duration;
 
-        self.total_duration = source
-            .total_duration()
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-
-        let sink = rodio::Sink::connect_new(self._stream.mixer());
+        let sink = Sink::connect_new(self._stream.mixer());
         sink.set_volume(self.volume);
         sink.append(source);
 
@@ -348,11 +715,24 @@ impl MusicPlayerApp {
 
         let sink = Arc::new(sink);
         self.sink = Some(Arc::clone(&sink));
-        self.current_file_path = Some(path.clone());
+
+        // В интерфейсе сохраняется путь к исходному файлу,
+        // а не к временному WAV.
+        self.current_file_path = Some(original_path.clone());
+        // Если пользователь вручную выбрал трек,
+        // удаляем его из случайной очереди этого плейлиста.
+        if let Some(parent) = std::path::Path::new(&original_path).parent() {
+            let folder_key = parent.to_string_lossy().to_string();
+
+            if let Ok(mut states) = self.playlist_shuffle_states.lock() {
+                if let Some(state) = states.get_mut(&folder_key) {
+                    state.queue.retain(|path| path != &original_path);
+                }
+            }
+        }
         self.current_position = 0.0;
 
-        // Автопереход теперь работает в отдельном потоке и не зависит от окна.
-        self.start_auto_next_worker(sink, path, generation);
+        self.start_auto_next_worker(sink, original_path, generation);
     }
 
     // Перемотка текущего трека на указанное количество секунд.
@@ -383,42 +763,36 @@ impl MusicPlayerApp {
     }
 
     fn start_auto_next_worker(&self, sink: Arc<Sink>, current_path: String, generation: u64) {
-        let path_obj = std::path::Path::new(&current_path);
-        let Some(parent_dir) = path_obj.parent() else {
+        let Some(parent_dir) = std::path::Path::new(&current_path)
+            .parent()
+            .map(|path| path.to_path_buf())
+        else {
             return;
         };
 
-        let mut files: Vec<String> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(parent_dir) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let p = entry.path();
-                if p.is_file() {
-                    if let Some(ext) = p.extension() {
-                        let ext_str = ext.to_string_lossy().to_lowercase();
-                        if matches!(ext_str.as_str(), "mp3" | "wav" | "flac" | "ogg" | "m4a") {
-                            files.push(p.to_string_lossy().to_string());
-                        }
-                    }
-                }
-            }
-        }
-        files.sort();
+        let files = playlist_audio_files(&parent_dir);
 
-        let Some(mut current_idx) = files.iter().position(|f| f == &current_path) else {
+        let Some(initial_index) = files.iter().position(|path| path == &current_path) else {
             return;
         };
+
+        let folder_key = parent_dir.to_string_lossy().to_string();
 
         let generation_counter = Arc::clone(&self.track_generation);
         let track_gate = Arc::clone(&self.track_gate);
+        let shuffle_states = Arc::clone(&self.playlist_shuffle_states);
         let event_tx = self.track_event_tx.clone();
 
         std::thread::spawn(move || {
+            let mut current_path = current_path;
+            let mut sequential_index = initial_index;
+
             loop {
                 if generation_counter.load(Ordering::SeqCst) != generation {
                     return;
                 }
 
-                // Ожидаем окончания текущего файла. Это ожидание не зависит от интерфейса.
+                // Дожидаемся окончания текущей композиции.
                 sink.sleep_until_end();
 
                 if generation_counter.load(Ordering::SeqCst) != generation {
@@ -427,17 +801,69 @@ impl MusicPlayerApp {
 
                 let mut next_loaded = false;
 
-                // Если один файл повреждён, пробуем следующий поддерживаемый файл в папке.
+                // Если один файл повреждён, пробуем остальные.
                 for _ in 0..files.len() {
-                    current_idx = (current_idx + 1) % files.len();
-                    let next_path = files[current_idx].clone();
+                    let next_path = {
+                        let mut states = match shuffle_states.lock() {
+                            Ok(states) => states,
+                            Err(_) => return,
+                        };
+
+                        let state = states.entry(folder_key.clone()).or_default();
+
+                        if state.enabled {
+                            // Убираем отсутствующие файлы и текущую композицию.
+                            state.queue.retain(|candidate| {
+                                files.contains(candidate) && candidate != &current_path
+                            });
+
+                            // Если случайная очередь закончилась,
+                            // начинаем новый цикл без немедленного повтора.
+                            if state.queue.is_empty() {
+                                let mut candidates: Vec<String> = files
+                                    .iter()
+                                    .filter(|candidate| candidate.as_str() != current_path.as_str())
+                                    .cloned()
+                                    .collect();
+
+                                // Для плейлиста из одного файла
+                                // разрешаем повтор этого файла.
+                                if candidates.is_empty() {
+                                    candidates = files.clone();
+                                }
+
+                                shuffle_playlist_paths(&mut candidates);
+                                state.queue = candidates;
+                            }
+
+                            if state.queue.is_empty() {
+                                None
+                            } else {
+                                Some(state.queue.remove(0))
+                            }
+                        } else {
+                            // Выключили перемешивание:
+                            // возвращаемся к сортированному порядку
+                            // после текущей композиции.
+                            state.queue.clear();
+
+                            sequential_index = (sequential_index + 1) % files.len();
+
+                            Some(files[sequential_index].clone())
+                        }
+                    };
+
+                    let Some(next_path) = next_path else {
+                        continue;
+                    };
 
                     let file = match std::fs::File::open(&next_path) {
                         Ok(file) => file,
                         Err(_) => continue,
                     };
 
-                    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    let len = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+
                     let source = match Decoder::builder()
                         .with_data(file)
                         .with_byte_len(len)
@@ -450,21 +876,31 @@ impl MusicPlayerApp {
 
                     let duration = source
                         .total_duration()
-                        .map(|d| d.as_secs_f64())
+                        .map(|duration| duration.as_secs_f64())
                         .unwrap_or(0.0);
 
-                    // Не даём старому потоку добавить трек после ручного выбора другого файла.
                     {
+                        // Не позволяем старому потоку добавить трек
+                        // после ручного выбора другой композиции.
                         let _guard = track_gate.lock().unwrap();
+
                         if generation_counter.load(Ordering::SeqCst) != generation {
                             return;
                         }
+
                         sink.append(source);
+
                         let _ = event_tx.send(PlayerEvent::TrackChanged {
                             generation,
-                            path: next_path,
+                            path: next_path.clone(),
                             duration,
                         });
+                    }
+
+                    current_path = next_path;
+
+                    if let Some(index) = files.iter().position(|path| path == &current_path) {
+                        sequential_index = index;
                     }
 
                     next_loaded = true;
@@ -473,6 +909,7 @@ impl MusicPlayerApp {
 
                 if !next_loaded {
                     let _ = event_tx.send(PlayerEvent::PlaylistEnded { generation });
+
                     return;
                 }
             }
@@ -486,7 +923,7 @@ fn build_github_updater() -> Result<self_update::backends::github::Update, Strin
     let mut builder = self_update::backends::github::Update::configure();
     builder
         .repo_owner("OzzICher")
-        .repo_name("music_player")
+        .repo_name("music_player-releases")
         .bin_name("music_player")
         .bin_path_in_archive("music_player.exe")
         .current_version(env!("CARGO_PKG_VERSION"))
@@ -1087,58 +1524,731 @@ fn save_selected_sound_pack(name: &str) {
     save_setting_value("sound_pack", name);
 }
 
+/// Загружает JPEG-кадр в текстуру egui.
+fn load_video_frame_texture(
+    ctx: &egui::Context,
+    path: &std::path::Path,
+    texture_name: String,
+) -> Option<egui::TextureHandle> {
+    let image = image::open(path).ok()?;
+    let rgba = image.to_rgba8();
+
+    let size = [rgba.width() as usize, rgba.height() as usize];
+
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+
+    Some(ctx.load_texture(texture_name, color_image, egui::TextureOptions::LINEAR))
+}
+
+/// Рисует кадр с сохранением пропорций и заданной прозрачностью.
+fn paint_video_frame(ui: &egui::Ui, rect: egui::Rect, texture: &egui::TextureHandle, opacity: f32) {
+    let image_size = texture.size_vec2();
+
+    if image_size.x <= 0.0 || image_size.y <= 0.0 {
+        return;
+    }
+
+    let scale = (rect.width() / image_size.x).min(rect.height() / image_size.y);
+
+    let fitted_size = image_size * scale;
+
+    let image_rect = egui::Rect::from_center_size(rect.center(), fitted_size);
+
+    ui.painter().image(
+        texture.id(),
+        image_rect,
+        egui::Rect::from_min_max(egui::Pos2::new(0.0, 0.0), egui::Pos2::new(1.0, 1.0)),
+        egui::Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0) as u8),
+    );
+}
+
+/// Собирает аудиофайлы непосредственно из указанной папки.
+
+/// Рекурсивно собирает поддерживаемые аудиофайлы.
+fn collect_playlist_files(folder: &std::path::Path, files: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+
+    let mut entries: Vec<_> = entries.filter_map(|entry| entry.ok()).collect();
+
+    entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_lowercase());
+
+    for entry in entries {
+        let path = entry.path();
+
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+
+        // Входим во вложенные папки.
+        if file_type.is_dir() {
+            collect_playlist_files(&path, files);
+            continue;
+        }
+
+        if !file_type.is_file() {
+            continue;
+        }
+
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        if matches!(
+            extension.as_str(),
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mp4"
+        ) {
+            files.push(path.to_string_lossy().to_string());
+        }
+    }
+}
+
+/// Собирает аудиофайлы из всей структуры плейлиста.
+fn playlist_audio_files(folder: &std::path::Path) -> Vec<String> {
+    let mut files = Vec::new();
+
+    collect_playlist_files(folder, &mut files);
+
+    files.sort_by_key(|path| path.to_lowercase());
+
+    files
+}
+
+/// Перемешивает список без дополнительных библиотек.
+fn shuffle_playlist_paths(paths: &mut [String]) {
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+
+    seed ^= std::process::id() as u64;
+
+    if seed == 0 {
+        seed = 0x9E3779B97F4A7C15;
+    }
+
+    // Алгоритм Fisher-Yates.
+    for index in (1..paths.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+
+        let swap_index = (seed % (index as u64 + 1)) as usize;
+        paths.swap(index, swap_index);
+    }
+}
+
+/// Выбирает первый трек при нажатии «Играть».
+fn take_playlist_start(
+    folder: &std::path::Path,
+    shuffle_states: &PlaylistShuffleMap,
+) -> Option<String> {
+    let mut files = playlist_audio_files(folder);
+
+    if files.is_empty() {
+        return None;
+    }
+
+    let folder_key = folder.to_string_lossy().to_string();
+    let mut states = shuffle_states.lock().unwrap();
+
+    let state = states.entry(folder_key).or_default();
+
+    if state.enabled {
+        // При явном запуске создаём новый случайный порядок.
+        state.queue = files;
+        shuffle_playlist_paths(&mut state.queue);
+
+        if !state.queue.is_empty() {
+            Some(state.queue.remove(0))
+        } else {
+            None
+        }
+    } else {
+        state.queue.clear();
+        Some(files.remove(0))
+    }
+}
+
+/// Включает или выключает перемешивание выбранной папки.
+fn toggle_playlist_shuffle(
+    folder: &std::path::Path,
+    current_file: Option<&str>,
+    shuffle_states: &PlaylistShuffleMap,
+) {
+    let folder_key = folder.to_string_lossy().to_string();
+
+    let current_in_folder = current_file.and_then(|current| {
+        let current_path = std::path::Path::new(current);
+
+        if current_path.starts_with(folder) {
+            Some(current.to_string())
+        } else {
+            None
+        }
+    });
+
+    let mut files = playlist_audio_files(folder);
+    let mut states = shuffle_states.lock().unwrap();
+
+    let state = states.entry(folder_key).or_default();
+
+    state.enabled = !state.enabled;
+    state.queue.clear();
+
+    if state.enabled {
+        // Уже воспроизводимый трек повторно в очередь не добавляем.
+        if let Some(current) = current_in_folder {
+            files.retain(|path| path != &current);
+        }
+
+        shuffle_playlist_paths(&mut files);
+        state.queue = files;
+    }
+}
+
+/// Компактная кнопка управления плейлистом.
+
+fn playlist_icon_button(ui: &mut egui::Ui, shuffle_icon: bool, active: bool) -> egui::Response {
+    // Сохраняем прежний размер области нажатия.
+    let response = ui.add_sized(
+        egui::vec2(28.0, 24.0),
+        egui::Button::new("")
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+            .rounding(egui::Rounding::ZERO),
+    );
+
+    // Обводка видна при наведении и постоянно,
+    // пока переключатель активен.
+    let show_outline = active || response.hovered() || response.is_pointer_button_down_on();
+
+    // Плавное появление и исчезновение обводки.
+    let opacity = ui.ctx().animate_bool(response.id, show_outline);
+
+    if opacity > 0.01 {
+        ui.painter().rect_stroke(
+            response.rect,
+            egui::Rounding::ZERO,
+            egui::Stroke::new(
+                1.0,
+                egui::Color32::from_white_alpha((opacity * 255.0) as u8),
+            ),
+        );
+    }
+
+    let center = response.rect.center();
+
+    let color = if active || response.hovered() {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_gray(190)
+    };
+
+    let painter = ui.painter();
+
+    if !shuffle_icon {
+        // Play.
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(center.x - 4.0, center.y - 6.0),
+                egui::pos2(center.x + 5.0, center.y),
+                egui::pos2(center.x - 4.0, center.y + 6.0),
+            ],
+            color,
+            egui::Stroke::NONE,
+        ));
+    } else {
+        // Shuffle.
+        let stroke = egui::Stroke::new(1.6, color);
+
+        painter.line_segment(
+            [
+                egui::pos2(center.x - 6.0, center.y - 4.5),
+                egui::pos2(center.x + 6.0, center.y + 4.5),
+            ],
+            stroke,
+        );
+
+        painter.line_segment(
+            [
+                egui::pos2(center.x - 6.0, center.y + 4.5),
+                egui::pos2(center.x + 6.0, center.y - 4.5),
+            ],
+            stroke,
+        );
+
+        painter.line_segment(
+            [
+                egui::pos2(center.x + 2.0, center.y + 4.5),
+                egui::pos2(center.x + 6.0, center.y + 4.5),
+            ],
+            stroke,
+        );
+
+        painter.line_segment(
+            [
+                egui::pos2(center.x + 6.0, center.y + 4.5),
+                egui::pos2(center.x + 4.0, center.y + 1.5),
+            ],
+            stroke,
+        );
+
+        painter.line_segment(
+            [
+                egui::pos2(center.x + 2.0, center.y - 4.5),
+                egui::pos2(center.x + 6.0, center.y - 4.5),
+            ],
+            stroke,
+        );
+
+        painter.line_segment(
+            [
+                egui::pos2(center.x + 6.0, center.y - 4.5),
+                egui::pos2(center.x + 4.0, center.y - 1.5),
+            ],
+            stroke,
+        );
+    }
+
+    response
+}
+
+#[cfg(target_os = "windows")]
+fn get_windows_cursor_position() -> Option<(i32, i32)> {
+    #[repr(C)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetPhysicalCursorPos(point: *mut WinPoint) -> i32;
+    }
+
+    let mut point = WinPoint { x: 0, y: 0 };
+
+    let success = unsafe { GetPhysicalCursorPos(&mut point) };
+
+    if success != 0 {
+        Some((point.x, point.y))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_windows_cursor_position() -> Option<(i32, i32)> {
+    None
+}
+
+/// Преобразует координаты Windows в координаты интерфейса egui.
+fn get_egui_drop_position(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let (inner_rect, pixels_per_point) =
+        ctx.input(|i| (i.viewport().inner_rect, i.pixels_per_point));
+
+    let inner_rect = inner_rect?;
+    let (x, y) = get_windows_cursor_position()?;
+
+    let scale = pixels_per_point.max(0.01);
+
+    // Переводим физические пиксели в логические точки.
+    let screen_position = egui::pos2(x as f32 / scale, y as f32 / scale);
+
+    // Проверяем, находится ли курсор внутри окна.
+    if !inner_rect.contains(screen_position) {
+        return None;
+    }
+
+    // Переводим экранные координаты в координаты egui.
+    Some(screen_position - inner_rect.min.to_vec2())
+}
+
 fn draw_file_tree(
     ui: &mut egui::Ui,
     path: &std::path::Path,
     current_file: &Option<String>,
+    selected_library_tracks: &mut Vec<std::path::PathBuf>,
+    selection_anchor: &mut Option<std::path::PathBuf>,
+    shuffle_states: &PlaylistShuffleMap,
+    dropped_paths: &[std::path::PathBuf],
+    hovering_external_files: bool,
+    drop_pointer_pos: Option<egui::Pos2>,
+    import_target: &mut Option<std::path::PathBuf>,
+    pending_move: &mut Option<(Vec<std::path::PathBuf>, std::path::PathBuf)>,
 ) -> Option<(String, bool)> {
     let mut clicked_file = None;
 
-    if let Ok(entries) = std::fs::read_dir(path) {
-        let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-        entries.sort_by_key(|e| {
-            let is_dir = e.path().is_dir();
-            (is_dir, e.file_name().to_string_lossy().to_lowercase())
-        });
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return None;
+    };
 
-        for entry in entries {
-            let entry_path = entry.path();
-            if entry_path.is_dir() {
-                let folder_name = entry_path.file_name().unwrap_or_default().to_string_lossy();
-                egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("💿PLAYLIST {}", folder_name)).size(18.0),
-                )
-                .default_open(false)
-                .show(ui, |ui| {
-                    if let Some(file) = draw_file_tree(ui, &entry_path, current_file) {
+    let mut entries: Vec<_> = entries.filter_map(|entry| entry.ok()).collect();
+
+    entries.sort_by_key(|entry| {
+        let is_dir = entry.path().is_dir();
+
+        (is_dir, entry.file_name().to_string_lossy().to_lowercase())
+    });
+    // Список аудиофайлов текущей папки в порядке отображения.
+    let folder_audio_paths: Vec<std::path::PathBuf> = entries
+        .iter()
+        .filter_map(|entry| {
+            let candidate = entry.path();
+
+            if candidate.is_file() && library::is_supported_audio_file(&candidate) {
+                Some(candidate)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for entry in entries {
+        let entry_path = entry.path();
+
+        // ----------------------------
+        // ПАПКИ И ВЛОЖЕННЫЕ ПАПКИ
+        // ----------------------------
+        if entry_path.is_dir() {
+            let folder_name = entry_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+
+            let folder_key = entry_path.to_string_lossy().to_string();
+
+            let shuffle_enabled = shuffle_states
+                .lock()
+                .unwrap()
+                .get(&folder_key)
+                .map(|state| state.enabled)
+                .unwrap_or(false);
+
+            let header_id = ui.make_persistent_id(("playlist_header", folder_key.as_str()));
+
+            let mut collapsing_state =
+                egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    header_id,
+                    false,
+                );
+
+            // Строка управления плейлистом.
+            let mut title_clicked = false;
+
+            let header_response = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+
+                collapsing_state
+                    .show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+
+                // Кнопка Play.
+                let play_response =
+                    playlist_icon_button(ui, false, false).on_hover_text("Играть плейлист");
+
+                if play_response.clicked() {
+                    if let Some(start_path) = take_playlist_start(&entry_path, shuffle_states) {
+                        clicked_file = Some((start_path, true));
+                    }
+                }
+
+                // Кнопка Shuffle.
+                let shuffle_response = playlist_icon_button(ui, true, shuffle_enabled)
+                    .on_hover_text(if shuffle_enabled {
+                        "Выключить перемешивание"
+                    } else {
+                        "Включить перемешивание"
+                    });
+
+                if shuffle_response.clicked() {
+                    toggle_playlist_shuffle(&entry_path, current_file.as_deref(), shuffle_states);
+                }
+
+                // Название папки.
+                let title_response = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("     💿PLAYLIST {}", folder_name)).size(18.0),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+
+                title_clicked = title_response.clicked();
+            });
+            // Нажатие на название тоже раскрывает или сворачивает папку.
+            if title_clicked {
+                collapsing_state.set_open(!collapsing_state.is_open());
+            }
+            // Если пользователь перетаскивает файлы из Проводника
+            // на эту строку, показываем белую обводку.
+            let header_rect = header_response.response.rect;
+
+            let folder_is_open = collapsing_state.is_open();
+            collapsing_state.store(ui.ctx());
+
+            let mut contents_rect: Option<egui::Rect> = None;
+
+            // Отрисовываем содержимое плейлиста.
+            if folder_is_open {
+                let has_entries = std::fs::read_dir(&entry_path)
+                    .map(|entries| entries.into_iter().any(|entry| entry.is_ok()))
+                    .unwrap_or(false);
+
+                ui.indent(header_id.with("playlist_contents"), |ui| {
+                    if !has_entries {
+                        ui.label(
+                            egui::RichText::new("Плейлист пуст")
+                                .color(egui::Color32::GRAY)
+                                .size(12.0),
+                        );
+                    } else if let Some(file) = draw_file_tree(
+                        ui,
+                        &entry_path,
+                        current_file,
+                        selected_library_tracks,
+                        selection_anchor,
+                        shuffle_states,
+                        dropped_paths,
+                        hovering_external_files,
+                        drop_pointer_pos,
+                        import_target,
+                        pending_move,
+                    ) {
                         clicked_file = Some(file);
                     }
+
+                    // Запоминаем границы всех композиций.
+                    contents_rect = Some(ui.min_rect());
                 });
-            } else if let Some(ext) = entry_path.extension() {
-                let ext_str = ext.to_string_lossy().to_lowercase();
-                if matches!(ext_str.as_str(), "mp3" | "wav" | "flac" | "ogg" | "m4a") {
-                    let file_name = entry_path.file_name().unwrap_or_default().to_string_lossy();
-                    let path_str = entry_path.to_string_lossy().to_string();
-                    let is_selected = current_file.as_ref().map_or(false, |f| f == &path_str);
+            }
 
-                    let response = ui.selectable_label(is_selected, format!("🎵 {}", file_name));
+            // Объединяем заголовок и содержимое в один прямоугольник.
+            let folder_drop_rect = if let Some(contents) = contents_rect {
+                egui::Rect::from_min_max(
+                    header_rect.min,
+                    egui::pos2(
+                        header_rect.right().max(contents.right()) + 10.0,
+                        header_rect.bottom().max(contents.bottom()) + 4.0,
+                    ),
+                )
+            } else {
+                header_rect
+            };
 
-                    // Одинарный клик выбирает трек и загружает его на паузе.
-                    // Двойной клик сразу запускает воспроизведение.
-                    if response.double_clicked() {
-                        clicked_file = Some((path_str, true));
-                    } else if response.clicked() {
-                        clicked_file = Some((path_str, false));
+            // Проверяем попадание курсора.
+            let is_drop_target = drop_pointer_pos.is_some_and(|pos| folder_drop_rect.contains(pos));
+
+            // Создаём Drop-зону для внутренних перемещений.
+            let folder_drop_response = ui.interact(
+                folder_drop_rect,
+                header_id.with("folder_move_drop_zone"),
+                egui::Sense::hover(),
+            );
+
+            // Проверяем, находится ли внутренний трек над этой папкой.
+            let internal_drag_hovering = folder_drop_response
+                .dnd_hover_payload::<Vec<std::path::PathBuf>>()
+                .is_some();
+
+            // Рисуем одну общую белую обводку.
+            if (hovering_external_files && is_drop_target) || internal_drag_hovering {
+                ui.painter().rect_stroke(
+                    folder_drop_rect,
+                    egui::Rounding::ZERO,
+                    egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
+                );
+            }
+
+            // Сохраняем прежний импорт из Проводника.
+            if !dropped_paths.is_empty() && is_drop_target && import_target.is_none() {
+                println!("DROP TARGET: {}", entry_path.display());
+
+                *import_target = Some(entry_path.clone());
+            }
+
+            // Принимаем внутреннее перемещение.
+            if pending_move.is_none() {
+                if let Some(sources) =
+                    folder_drop_response.dnd_release_payload::<Vec<std::path::PathBuf>>()
+                {
+                    *pending_move = Some((sources.as_ref().clone(), entry_path.clone()));
+                }
+            }
+        }
+        // ----------------------------
+        // АУДИОФАЙЛЫ
+        // ----------------------------
+        else if entry_path.is_file() {
+            let Some(ext) = entry_path.extension() else {
+                continue;
+            };
+
+            let ext_str = ext.to_string_lossy().to_lowercase();
+
+            if !matches!(
+                ext_str.as_str(),
+                "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mp4"
+            ) {
+                continue;
+            }
+
+            let file_name = entry_path.file_name().unwrap_or_default().to_string_lossy();
+
+            let path_str = entry_path.to_string_lossy().to_string();
+
+            let is_selected = selected_library_tracks.contains(&entry_path)
+                || (selected_library_tracks.is_empty()
+                    && current_file
+                        .as_ref()
+                        .is_some_and(|current| current == &path_str));
+
+            let response = ui.selectable_label(is_selected, format!("   🎵 {}", file_name));
+
+            // Если трек входит в выделенную группу,
+            // перетаскиваем всю группу, иначе только его самого.
+            let drag_sources = if selected_library_tracks.contains(&entry_path) {
+                selected_library_tracks.clone()
+            } else {
+                vec![entry_path.clone()]
+            };
+
+            response
+                .interact(egui::Sense::drag())
+                .dnd_set_drag_payload(drag_sources);
+
+            // Двойной клик — воспроизводим композицию.
+            if response.double_clicked() {
+                selected_library_tracks.clear();
+                selected_library_tracks.push(entry_path.clone());
+                *selection_anchor = Some(entry_path.clone());
+
+                clicked_file = Some((path_str, true));
+            }
+            // Обрабатываем обычный клик и Shift + клик.
+            else if response.clicked() {
+                let shift_pressed = ui.input(|i| i.modifiers.shift);
+
+                if shift_pressed {
+                    // При первом Shift-клике используем текущий трек
+                    // как начальную точку, если она ещё не задана.
+                    let anchor = selection_anchor
+                        .clone()
+                        .or_else(|| current_file.as_ref().map(std::path::PathBuf::from));
+
+                    let anchor_index = anchor
+                        .as_ref()
+                        .filter(|anchor| anchor.parent() == entry_path.parent())
+                        .and_then(|anchor| {
+                            folder_audio_paths.iter().position(|path| path == anchor)
+                        });
+
+                    let target_index = folder_audio_paths
+                        .iter()
+                        .position(|path| path == &entry_path);
+
+                    if let (Some(start), Some(end)) = (anchor_index, target_index) {
+                        let first = start.min(end);
+                        let last = start.max(end);
+
+                        selected_library_tracks.clear();
+
+                        selected_library_tracks
+                            .extend(folder_audio_paths[first..=last].iter().cloned());
+                    } else {
+                        // Если начальная точка находится в другой папке,
+                        // начинаем новое выделение с текущей композиции.
+                        selected_library_tracks.clear();
+                        selected_library_tracks.push(entry_path.clone());
+
+                        *selection_anchor = Some(entry_path.clone());
                     }
+                } else {
+                    // Обычный клик — выделяем только одну композицию.
+                    selected_library_tracks.clear();
+                    selected_library_tracks.push(entry_path.clone());
+
+                    *selection_anchor = Some(entry_path.clone());
+
+                    // Сохраняем прежнее поведение одинарного клика.
+                    clicked_file = Some((path_str, false));
                 }
             }
         }
     }
+
     clicked_file
 }
 
 impl eframe::App for MusicPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Получаем текст бегущей строки из фонового потока.
+        while let Ok(new_text) = self.ticker_event_rx.try_recv() {
+            self.ticker_text = new_text;
+            ctx.request_repaint();
+        }
+        // Диагностика системного Drag & Drop.
+        let dropped_files = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| (file.name.clone(), file.path.clone()))
+                .collect::<Vec<_>>()
+        });
+
+        // Получаем координаты курсора.
+        let drop_pointer_pos = get_egui_drop_position(ctx);
+
+        // Выводим результат отпускания.
+        for (name, path) in &dropped_files {
+            println!("DROP EVENT: name={}, path={:?}", name, path);
+        }
+
+        // Выводим координаты только после отпускания.
+        if !dropped_files.is_empty() {
+            let windows_cursor = get_windows_cursor_position();
+
+            let (inner_rect, pixels_per_point) =
+                ctx.input(|i| (i.viewport().inner_rect, i.pixels_per_point));
+
+            println!("DROP POINTER (egui): {:?}", drop_pointer_pos);
+
+            println!("DROP POINTER (Windows): {:?}", windows_cursor);
+
+            println!("WINDOW INNER RECT: {:?}", inner_rect);
+
+            println!("PIXELS PER POINT: {}", pixels_per_point);
+        }
+
+        // Следим за состоянием главного окна.
+        let window_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+
+        let now = ctx.input(|i| i.time);
+
+        // При сворачивании останавливаем смену кадров.
+        if window_minimized {
+            if !self.thumbnail_was_minimized {
+                // Отменяем результаты незавершённых запросов кадров.
+                self.thumbnail_request_id = self.thumbnail_request_id.wrapping_add(1);
+
+                self.thumbnail_loading = false;
+                self.next_local_thumbnail = None;
+                self.thumbnail_transition_started = None;
+            }
+
+            self.thumbnail_was_minimized = true;
+        } else if self.thumbnail_was_minimized {
+            // После восстановления начинаем отсчёт заново.
+            self.thumbnail_was_minimized = false;
+            self.thumbnail_last_change_time = now;
+        }
         // Получаем результаты проверки/установки обновлений из фонового потока.
         while let Ok(event) = self.update_event_rx.try_recv() {
             match event {
@@ -1162,6 +2272,246 @@ impl eframe::App for MusicPlayerApp {
             }
         }
 
+        // Получаем результаты YouTube-поиска.
+        while let Ok(event) = self.youtube_search_event_rx.try_recv() {
+            match event {
+                YouTubeSearchEvent::Finished(result) => {
+                    self.youtube_search_loading = false;
+
+                    match result {
+                        Ok(tracks) => {
+                            let count = tracks.len();
+
+                            self.youtube_search_results = tracks;
+                            self.youtube_search_message =
+                                Some(format!("Найдено результатов: {}", count));
+                        }
+
+                        Err(error) => {
+                            self.youtube_search_message = Some(format!("Ошибка поиска: {}", error));
+                        }
+                    }
+                }
+            }
+        }
+        // Получаем результаты импорта файлов.
+        while let Ok(event) = self.library_import_event_rx.try_recv() {
+            match event {
+                LibraryImportEvent::Finished(report) => {
+                    self.library_import_loading = false;
+
+                    let mut message = format!(
+                        "Импорт завершён: добавлено {}, пропущено {}.",
+                        report.copied, report.skipped,
+                    );
+
+                    if let Some(error) = report.errors.first() {
+                        message.push_str(&format!(" Ошибка: {error}"));
+                    }
+
+                    self.library_import_message = Some(message);
+                }
+
+                LibraryImportEvent::MoveFinished(results) => {
+                    self.library_import_loading = false;
+
+                    let mut moved = 0;
+                    let mut unchanged = 0;
+                    let mut errors = Vec::new();
+
+                    let mut moved_paths: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+
+                    for (source, result) in results {
+                        match result {
+                            Ok(final_path) if final_path != source => {
+                                moved += 1;
+
+                                let old_path_string = source.to_string_lossy().to_string();
+
+                                // Если перемещена играющая локальная композиция,
+                                // обновляем её путь, не останавливая Sink.
+                                if self.current_online_track.is_none()
+                                    && self.current_file_path.as_deref()
+                                        == Some(old_path_string.as_str())
+                                {
+                                    self.current_file_path =
+                                        Some(final_path.to_string_lossy().to_string());
+
+                                    self.selection_anchor = Some(final_path.clone());
+                                }
+
+                                // Обновляем сохранённое выделение.
+                                for selected_path in &mut self.selected_library_tracks {
+                                    if selected_path == &source {
+                                        *selected_path = final_path.clone();
+                                    }
+                                }
+
+                                if self.selection_anchor.as_ref() == Some(&source) {
+                                    self.selection_anchor = Some(final_path.clone());
+                                }
+
+                                moved_paths.push((source, final_path));
+                            }
+
+                            Ok(_) => {
+                                unchanged += 1;
+                            }
+
+                            Err(error) => {
+                                errors.push(error);
+                            }
+                        }
+                    }
+
+                    // Обновляем очереди Shuffle для изменённых папок.
+                    if !moved_paths.is_empty() {
+                        if let Ok(mut states) = self.playlist_shuffle_states.lock() {
+                            for (old_path, new_path) in &moved_paths {
+                                for path in [old_path, new_path] {
+                                    if let Some(parent) = path.parent() {
+                                        let folder_key = parent.to_string_lossy().to_string();
+
+                                        if let Some(state) = states.get_mut(&folder_key) {
+                                            state.queue.clear();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Перезапускаем только фоновую задачу автоперехода.
+                        // Сам аудиопоток и Sink продолжают работать.
+                        if self.current_online_track.is_none() {
+                            if let (Some(current_path), Some(sink)) =
+                                (self.current_file_path.clone(), self.sink.as_ref().cloned())
+                            {
+                                let generation =
+                                    self.track_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+                                self.start_auto_next_worker(sink, current_path, generation);
+                            }
+                        }
+                    }
+
+                    let mut message = format!(
+                        "Перемещение завершено: перемещено {}, без изменений {}.",
+                        moved, unchanged
+                    );
+
+                    if let Some(error) = errors.first() {
+                        message.push_str(&format!(" Ошибка: {}", error));
+                    }
+
+                    self.library_import_message = Some(message);
+                }
+            }
+        }
+        // Получаем результаты подготовки аудио и новых кадров.
+        while let Ok(event) = self.media_prepare_event_rx.try_recv() {
+            match event {
+                MediaPrepareEvent::Finished {
+                    request_id,
+                    original_path,
+                    auto_play,
+                    result,
+                    thumbnail_path,
+                } => {
+                    if request_id != self.media_prepare_request_id {
+                        if let Ok(temp_path) = result {
+                            let _ = std::fs::remove_file(temp_path);
+                        }
+
+                        continue;
+                    }
+
+                    self.media_prepare_loading = false;
+
+                    match result {
+                        Ok(temp_path) => {
+                            let playback_path = temp_path.clone();
+                            let cover_original_path = original_path.clone();
+
+                            self.load_prepared_and_play(
+                                original_path,
+                                playback_path,
+                                Some(temp_path),
+                                auto_play,
+                            );
+
+                            // Загружаем первый кадр только для текущего MP4.
+                            if self.current_file_path.as_deref()
+                                == Some(cover_original_path.as_str())
+                            {
+                                self.current_local_thumbnail =
+                                    thumbnail_path.as_deref().and_then(|path| {
+                                        load_video_frame_texture(
+                                            ctx,
+                                            path,
+                                            format!("video-cover-{request_id}"),
+                                        )
+                                    });
+
+                                self.next_local_thumbnail = None;
+                                self.thumbnail_next_frame_index = 1;
+                                self.thumbnail_last_change_time = now;
+                                self.thumbnail_loading = false;
+                            }
+                        }
+
+                        Err(error) => {
+                            self.media_prepare_message =
+                                Some(format!("Не удалось подготовить аудио: {error}"));
+                        }
+                    }
+                }
+
+                MediaPrepareEvent::ThumbnailFrameReady {
+                    thumbnail_id,
+                    original_path,
+                    frame_index,
+                    result,
+                } => {
+                    // Отбрасываем результаты старого видео.
+                    if thumbnail_id != self.thumbnail_request_id
+                        || self.current_file_path.as_deref() != Some(original_path.as_str())
+                    {
+                        continue;
+                    }
+
+                    self.thumbnail_loading = false;
+
+                    // Если окно свёрнуто, новый кадр не используем.
+                    if window_minimized {
+                        continue;
+                    }
+
+                    match result {
+                        Ok(frame_path) => {
+                            if let Some(texture) = load_video_frame_texture(
+                                ctx,
+                                &frame_path,
+                                format!("video-frame-{thumbnail_id}-{frame_index}"),
+                            ) {
+                                self.next_local_thumbnail = Some(texture);
+                                self.thumbnail_transition_started = Some(now);
+                                self.thumbnail_next_frame_index = frame_index.saturating_add(1);
+                            } else {
+                                self.thumbnail_next_frame_index = frame_index.saturating_add(1);
+                                self.thumbnail_last_change_time = now;
+                            }
+                        }
+
+                        Err(_) => {
+                            // Если кадр не извлёкся, пробуем следующий.
+                            self.thumbnail_next_frame_index = frame_index.saturating_add(1);
+                            self.thumbnail_last_change_time = now;
+                        }
+                    }
+                }
+            }
+        }
+
         // Забираем события от фонового аудиопотока, когда интерфейс снова обновится.
         while let Ok(event) = self.track_event_rx.try_recv() {
             match event {
@@ -1170,7 +2520,8 @@ impl eframe::App for MusicPlayerApp {
                     path,
                     duration,
                 } if generation == self.track_generation.load(Ordering::SeqCst) => {
-                    self.current_file_path = Some(path);
+                    self.current_file_path = Some(path.clone());
+                    self.selection_anchor = Some(std::path::PathBuf::from(path));
                     self.total_duration = duration;
                     self.current_position = 0.0;
                 }
@@ -1183,7 +2534,75 @@ impl eframe::App for MusicPlayerApp {
                 _ => {}
             }
         }
+        // Управление плавной сменой кадров MP4.
+        if !window_minimized {
+            // Завершаем переход, когда растворение достигло 100%.
+            if let Some(start_time) = self.thumbnail_transition_started {
+                let progress = ((now - start_time) / 0.6).clamp(0.0, 1.0);
 
+                if progress >= 1.0 {
+                    self.current_local_thumbnail = self.next_local_thumbnail.take();
+
+                    self.thumbnail_transition_started = None;
+                    self.thumbnail_last_change_time = now;
+                } else {
+                    // Перерисовываем изображение во время перехода.
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+            }
+
+            let current_is_mp4 = self.current_file_path.as_ref().is_some_and(|path| {
+                std::path::Path::new(path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+            });
+
+            // Запрашиваем следующий кадр, если прошло три секунды.
+            if current_is_mp4
+                && self.current_local_thumbnail.is_some()
+                && self.next_local_thumbnail.is_none()
+                && self.thumbnail_transition_started.is_none()
+                && !self.thumbnail_loading
+                && now - self.thumbnail_last_change_time >= 3.0
+            {
+                let frame_count = if self.total_duration > 0.0 {
+                    (((self.total_duration - 0.05).max(0.0) / 3.0).floor() as u64).saturating_add(1)
+                } else {
+                    1
+                };
+
+                // Очень короткие видео оставляем со статичной обложкой.
+                if frame_count > 1 {
+                    let frame_index = self.thumbnail_next_frame_index % frame_count;
+
+                    let thumbnail_id = self.thumbnail_request_id;
+                    let original_path = self.current_file_path.clone().unwrap();
+                    let tx = self.media_prepare_event_tx.clone();
+
+                    self.thumbnail_loading = true;
+
+                    // Извлечение кадра выполняется в фоне.
+                    std::thread::spawn(move || {
+                        let input_path = std::path::Path::new(&original_path);
+
+                        // При повторе видео возвращаем первый кадр.
+                        let result = if frame_index == 0 {
+                            media_tools::extract_video_thumbnail(input_path)
+                        } else {
+                            media_tools::extract_video_frame(input_path, frame_index)
+                        };
+
+                        let _ = tx.send(MediaPrepareEvent::ThumbnailFrameReady {
+                            thumbnail_id,
+                            original_path,
+                            frame_index,
+                            result,
+                        });
+                    });
+                }
+            }
+        }
         // Подсчет времени сессии (только когда играет музыка)
         let dt = ctx.input(|i| i.unstable_dt); // Время между кадрами
         if self.is_playing {
@@ -1270,26 +2689,42 @@ impl eframe::App for MusicPlayerApp {
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            let settings_button = if self.settings_open {
-                                egui::Button::new("⚙").stroke(
-                                    egui::Stroke::new(
-                                        1.5,
-                                        egui::Color32::from_rgb(46, 160, 90),
-                                    ),
-                                )
+                        // Кнопка меню настроек с тремя горизонтальными полосками.
+                        let settings_button = egui::Button::new("")
+                            .stroke(if self.settings_open {
+                                egui::Stroke::new(1.5, egui::Color32::WHITE)
                             } else {
-                                egui::Button::new("⚙")
-                            };
+                                egui::Stroke::NONE
+                            })
+                            .rounding(egui::Rounding::ZERO);
 
-                            if ui.add_sized(
-                                egui::vec2(30.0, 28.0),
-                                settings_button,
-                            )
-                            .on_hover_text("Настройки")
-                            .clicked()
-                            {
-                                self.settings_open = !self.settings_open;
-                            }
+                        let response = ui.add_sized(
+                            egui::vec2(30.0, 28.0),
+                            settings_button,
+                        );
+
+                        let rect = response.rect;
+                        let center = rect.center();
+
+                        let icon_stroke = egui::Stroke::new(
+                            1.8,
+                            ui.visuals().text_color(),
+                        );
+
+                        // Рисуем три горизонтальные линии.
+                        for offset in [-5.0, 0.0, 5.0] {
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(center.x - 6.5, center.y + offset),
+                                    egui::pos2(center.x + 6.5, center.y + offset),
+                                ],
+                                icon_stroke,
+                            );
+                        }
+
+                        if response.on_hover_text("Настройки").clicked() {
+                            self.settings_open = !self.settings_open;
+                        }
                         },
                     );
                 });
@@ -1448,7 +2883,7 @@ impl eframe::App for MusicPlayerApp {
 
                     // Максимум 100 единиц, но оставляем минимум 90 единиц музыке.
                     let max_body_height = 100.0_f32
-                        .min((ui.available_height() - 90.0).max(0.0));
+                        .min((ui.available_height() - 128.0).max(0.0));
 
                     let body_height = max_body_height * openness;
 
@@ -1462,9 +2897,10 @@ impl eframe::App for MusicPlayerApp {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
 
-                                egui::ScrollArea::vertical()
-                                    .max_height(body_height)
-                                    .auto_shrink([false, false])
+                            egui::ScrollArea::vertical()
+                                .id_source("updates_scroll")
+                                .max_height(body_height)
+                                .auto_shrink([false, false])
                                     .show(ui, |ui| {
 
                                         ui.label(format!(
@@ -1481,7 +2917,7 @@ impl eframe::App for MusicPlayerApp {
                                             }
                                             UpdateState::Available(version) => {
                                                 ui.colored_label(
-                                                    egui::Color32::GREEN,
+                                                    egui::Color32::WHITE,
                                                     format!("Доступна новая версия: {version}"),
                                                 );
 
@@ -1515,6 +2951,51 @@ impl eframe::App for MusicPlayerApp {
                         );
                     }
 
+                                            // 3. УВЕДОМЛЕНИЯ — между деревом музыки и обновлениями.
+                                            // Место зарезервировано всегда, поэтому список не прыгает.
+
+                                            ui.add_space(4.0);
+
+                                            let status_width = ui.available_width();
+
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(status_width, 30.0),
+                                                egui::Layout::top_down(egui::Align::Min),
+                                                |ui| {
+                                                    if self.library_import_loading {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spinner();
+                                                            ui.label("Копирование файлов в плейлист...");
+                                                        });
+                                                    } else if self.media_prepare_loading {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spinner();
+                                                            ui.label("Подготовка аудио через FFmpeg...");
+                                                        });
+                                                    } else if let Some(message) = &self.library_import_message {
+                                                        let short_message: String =
+                                                            message.chars().take(100).collect();
+
+                                                        ui.label(
+                                                            egui::RichText::new(short_message)
+                                                                .size(12.0)
+                                                                .color(egui::Color32::WHITE),
+                                                        );
+                                                    } else if let Some(message) = &self.media_prepare_message {
+                                                        let short_message: String =
+                                                            message.chars().take(100).collect();
+
+                                                        ui.label(
+                                                            egui::RichText::new(short_message)
+                                                                .size(12.0)
+                                                                .color(egui::Color32::WHITE),
+                                                        );
+                                                    }
+                                                },
+                                            );
+
+                                            ui.add_space(4.0);
+
                     // 4. СПИСОК МУЗЫКИ — всё свободное пространство.
                     // --- СОДЕРЖИМОЕ ВЫБРАННОЙ ВКЛАДКИ ---
                     match self.active_tab {
@@ -1533,7 +3014,10 @@ impl eframe::App for MusicPlayerApp {
 
                                     if ui.button("   ➕ Открыть файл...").clicked() {
                                         if let Some(path) = rfd::FileDialog::new()
-                                            .add_filter("Аудио", &["mp3", "wav", "flac", "ogg", "m4a"])
+                                            .add_filter(
+                                                "Аудио и видео с аудиодорожкой",
+                                                &["mp3", "wav", "flac", "ogg", "m4a", "mp4"],
+                                            )
                                             .pick_file()
                                         {
                                             let path_str = path.to_string_lossy().to_string();
@@ -1542,12 +3026,72 @@ impl eframe::App for MusicPlayerApp {
                                     }
 
                                     ui.add_space(10.0);
-                                    ui.label(format!("Папка: {}", self.music_dir.display()));
+                                    // Получаем файлы, которые пользователь перетаскивает.
+                                    let dropped_paths = ui.input(|i| {
+                                        i.raw.dropped_files
+                                            .iter()
+                                            .filter_map(|file| file.path.clone())
+                                            .collect::<Vec<_>>()
+                                    });
+
+                                    let hovering_external_files =
+                                        ui.input(|i| !i.raw.hovered_files.is_empty());
+
+                                    let mut import_target: Option<std::path::PathBuf> = None;
+                                    let mut pending_move: Option<(
+                                        Vec<std::path::PathBuf>,
+                                        std::path::PathBuf,
+                                    )> = None;
+
+                                    // Заголовок музыкальной папки — зона импорта.
+                                    let (root_rect, root_response) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 18.0),
+                                        egui::Sense::hover(),
+                                    );
+
+                                    // Рисуем текст строго от левого края.
+                                    ui.painter().text(
+                                        root_rect.left_center(),
+                                        egui::Align2::LEFT_CENTER,
+                                        format!("Папка: {}", self.music_dir.display()),
+                                        egui::FontId::proportional(12.0),
+                                        ui.visuals().weak_text_color(),
+                                    );
+
+                                    // Определяем попадание курсора по Windows-координатам.
+                                    let root_is_drop_target = drop_pointer_pos
+                                        .is_some_and(|pos| root_rect.contains(pos));
+
+                                    // Белая обводка при перетаскивании.
+                                    if hovering_external_files && root_is_drop_target {
+                                        ui.painter().rect_stroke(
+                                            root_rect,
+                                            egui::Rounding::ZERO,
+                                            egui::Stroke::new(
+                                                1.0_f32,
+                                                egui::Color32::WHITE,
+                                            ),
+                                        );
+                                    }
+
+                                    // Файлы отпустили на корневой музыкальной папке.
+                                    if !dropped_paths.is_empty() && root_is_drop_target {
+                                        println!(
+                                            "DROP TARGET: {}",
+                                            self.music_dir.display()
+                                        );
+
+                                        import_target = Some(self.music_dir.clone());
+                                    }
+
                                     ui.add_space(5.0);
+
+
 
                                     let list_height = ui.available_height().max(0.0);
 
                                     egui::ScrollArea::vertical()
+                                        .id_source("music_list_scroll")
                                         .max_height(list_height)
                                         .min_scrolled_height(list_height)
                                         .auto_shrink([false, false])
@@ -1560,6 +3104,14 @@ impl eframe::App for MusicPlayerApp {
                                                             ui,
                                                             &self.music_dir,
                                                             &self.current_file_path,
+                                                            &mut self.selected_library_tracks,
+                                                            &mut self.selection_anchor,
+                                                            &self.playlist_shuffle_states,
+                                                            &dropped_paths,
+                                                            hovering_external_files,
+                                                            drop_pointer_pos,
+                                                            &mut import_target,
+                                                            &mut pending_move,
                                                         )
                                                     {
                                                         self.load_and_play(clicked_path, auto_play);
@@ -1567,11 +3119,22 @@ impl eframe::App for MusicPlayerApp {
                                                 },
                                             );
                                         });
+                                        // Запускаем перемещение после отрисовки дерева.
+                                        if let Some((sources, destination)) = pending_move.take() {
+                                            self.start_library_move(sources, destination);
+                                        }
+                                            // Запускаем импорт после отрисовки дерева.
+                                          if let Some(destination) = import_target {
+                                              self.start_library_import(
+                                                  dropped_paths,
+                                                  destination,
+                                              );
+                                          }
                                 },
                             );
                         }
 
-                        // ВКЛАДКА «ОНЛАЙН-ПОИСК»
+
                         LeftTab::OnlineSearch => {
                             let content_size = egui::vec2(
                                 ui.available_width(),
@@ -1582,29 +3145,366 @@ impl eframe::App for MusicPlayerApp {
                                 content_size,
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
-                                    ui.add_space(10.0);
-                                    ui.heading("Онлайн-поиск");
-                                    ui.label("Здесь появится поиск музыки.");
-                                },
-                            );
-                        }
+
+                                ui.add_space(10.0);
+
+
+                            let online_tabs_panel_rect = ui.max_rect();
+                            let mut active_online_tab_rect: Option<egui::Rect> = None;
+
+                            let online_tabs_response = ui.horizontal(|ui| {
+                                let tabs = [
+                                    (OnlineSearchTab::YouTube, "YouTube", 130.0),
+                                    (
+                                        OnlineSearchTab::SoundCloudAudius,
+                                        "SoundCloud + Audius",
+                                        180.0,
+                                    ),
+                                ];
+
+                                for (tab, label, width) in tabs {
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(width, 32.0),
+                                        egui::Sense::click(),
+                                    );
+
+                                    if response.clicked() {
+                                        self.online_search_tab = tab;
+                                    }
+
+                                    let selected = self.online_search_tab == tab;
+
+                                    let active_stroke = egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::WHITE,
+                                    );
+
+                                    let inactive_stroke = egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgb(42, 42, 42),
+                                    );
+
+                                    let active_fill = ui.visuals().panel_fill;
+                                    let inactive_fill = egui::Color32::from_rgb(29, 29, 29);
+
+                                    let painter = ui.painter();
+
+                                    painter.rect_filled(
+                                        rect,
+                                        egui::Rounding::ZERO,
+                                        if selected { active_fill } else { inactive_fill },
+                                    );
+
+                                    if selected {
+                                        active_online_tab_rect = Some(rect);
+
+                                        // Верхняя граница активной вкладки.
+                                        painter.line_segment(
+                                            [rect.left_top(), rect.right_top()],
+                                            active_stroke,
+                                        );
+
+                                        // Боковые границы.
+                                        painter.line_segment(
+                                            [rect.left_top(), rect.left_bottom()],
+                                            active_stroke,
+                                        );
+
+                                        painter.line_segment(
+                                            [rect.right_top(), rect.right_bottom()],
+                                            active_stroke,
+                                        );
+                                    } else {
+                                        painter.rect_stroke(
+                                            rect,
+                                            egui::Rounding::ZERO,
+                                            inactive_stroke,
+                                        );
+                                    }
+
+                                    painter.text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        label,
+                                        egui::FontId::proportional(14.0),
+                                        ui.visuals().text_color(),
+                                    );
+                                }
+                            });
+
+                            // Горизонтальная линия с разрывом под активной вкладкой.
+                            if let Some(active_rect) = active_online_tab_rect {
+                                let line_y = online_tabs_response.response.rect.bottom();
+
+                                let line_stroke = egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::WHITE,
+                                );
+
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(online_tabs_panel_rect.left(), line_y),
+                                        egui::pos2(active_rect.left(), line_y),
+                                    ],
+                                    line_stroke,
+                                );
+
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(active_rect.right(), line_y),
+                                        egui::pos2(online_tabs_panel_rect.right(), line_y),
+                                    ],
+                                    line_stroke,
+                                );
+                            }
+
+
+                                ui.add_space(10.0);
+
+                                // Показываем содержимое выбранной внутренней вкладки.
+                                if self.online_search_tab == OnlineSearchTab::YouTube {
+
+
+                                    // Строка поиска.
+                                    ui.horizontal(|ui| {
+                                        let field_width =
+                                            (ui.available_width() - 85.0).max(100.0);
+
+                                        let response = ui.add_sized(
+                                            egui::vec2(field_width, 36.0),
+                                            egui::TextEdit::singleline(
+                                                &mut self.youtube_search_query
+                                            )
+                                            .hint_text("Название трека или исполнитель"),
+                                        );
+
+                                        let enter_pressed =
+                                            response.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                                        let search_clicked = ui.add_enabled(
+                                            !self.youtube_search_loading,
+                                            egui::Button::new("Найти"),
+                                        ).clicked();
+
+                                        if search_clicked || enter_pressed {
+                                            self.start_youtube_search();
+                                        }
+                                    });
+
+                                    ui.add_space(12.0);
+
+                                    // Состояние поиска.
+                                    if self.youtube_search_loading {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label("Ищем музыку на YouTube...");
+                                        });
+                                    }
+
+                                    if let Some(message) = &self.youtube_search_message {
+                                        ui.label(message);
+                                    }
+                                    // Компактная информация о выбранной композиции.
+                                    if let Some(track) = self.selected_youtube_track_id.as_ref()
+                                        .and_then(|id| {
+                                            self.youtube_search_results
+                                                .iter()
+                                                .find(|track| &track.id == id)
+                                        })
+                                    {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Выбрано:")
+                                                    .strong()
+                                            );
+
+                                            ui.label(&track.title);
+
+                                            ui.label(
+                                                egui::RichText::new(format!("— {}", track.uploader))
+                                                    .color(egui::Color32::GRAY)
+                                            );
+                                        });
+
+                                        ui.add_space(4.0);
+                                    }
+                                    ui.separator();
+
+                                    // Список найденных результатов.
+
+                                    let mut clicked_track_id: Option<String> = None;
+
+                                    egui::ScrollArea::vertical()
+                                        .id_source("youtube_results_scroll")
+                                        .show(ui, |ui| {
+                                            for (index, track) in self.youtube_search_results.iter().enumerate() {
+                                                let selected =
+                                                    self.selected_youtube_track_id.as_deref()
+                                                        == Some(track.id.as_str());
+
+                                                let stroke = if selected {
+                                                    egui::Stroke::new(
+                                                        1.5,
+                                                        egui::Color32::WHITE,
+                                                    )
+                                                } else {
+                                                    egui::Stroke::new(
+                                                        1.0,
+                                                        egui::Color32::from_rgb(55, 55, 55),
+                                                    )
+                                                };
+
+                                                let mut clicked = false;
+
+                                                // Карточка результата.
+                                                egui::Frame::group(ui.style())
+                                                    .rounding(egui::Rounding::ZERO)
+                                                    .stroke(stroke)
+                                                    .show(ui, |ui| {
+                                                        ui.set_min_width(ui.available_width());
+
+                                                        ui.horizontal(|ui| {
+                                                            // Номер результата.
+                                                            ui.label(format!("{}.", index + 1));
+
+                                                            // Обложка.
+                                                            if let Some(url) = track.thumbnail_url.as_deref() {
+                                                                ui.add(
+                                                                    egui::Image::new(url)
+                                                                        .fit_to_exact_size(
+                                                                            egui::vec2(112.0, 63.0)
+                                                                        )
+                                                                );
+                                                            } else {
+                                                                ui.allocate_ui(
+                                                                    egui::vec2(112.0, 63.0),
+                                                                    |ui| {
+                                                                        ui.centered_and_justified(|ui| {
+                                                                            ui.label("Нет обложки");
+                                                                        });
+                                                                    },
+                                                                );
+                                                            }
+
+                                                            ui.add_space(5.0);
+
+                                                            // Информация о треке.
+                                                            ui.vertical(|ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(&track.title)
+                                                                        .strong()
+                                                                        .size(14.0)
+                                                                );
+
+                                                                ui.label(
+                                                                    egui::RichText::new(&track.uploader)
+                                                                        .color(egui::Color32::GRAY)
+                                                                );
+
+                                                                if let Some(seconds) = track.duration_seconds {
+                                                                    ui.label(
+                                                                        format!(
+                                                                            "{:02}:{:02}",
+                                                                            seconds / 60,
+                                                                            seconds % 60
+                                                                        )
+                                                                    );
+                                                                }
+
+                                                                // Выбор композиции.
+                                                                let button_text = if selected {
+                                                                    "✓ Выбрано"
+                                                                } else {
+                                                                    "Выбрать"
+                                                                };
+
+                                                                if ui.button(button_text).clicked() {
+                                                                    clicked = true;
+                                                                }
+
+                                                                // Открытие оригинального видео.
+                                                                ui.hyperlink_to(
+                                                                    "Открыть на YouTube",
+                                                                    &track.webpage_url,
+                                                                );
+                                                            });
+                                                        });
+                                                    });
+
+                                                if clicked {
+                                                    clicked_track_id = Some(track.id.clone());
+                                                }
+
+                                                ui.add_space(5.0);
+                                            }
+                                        });
+
+                                    // Применяем выбор после завершения обхода списка.
+                                    if let Some(id) = clicked_track_id {
+                                        self.selected_youtube_track_id = Some(id);
+                                    }
+
+                                    } else {
+                                        // Будущий совместный поиск SoundCloud + Audius.
+
+                                        ui.horizontal(|ui| {
+                                            let field_width =
+                                                (ui.available_width() - 85.0).max(100.0);
+
+                                            ui.add_sized(
+                                                egui::vec2(field_width, 36.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut self.soundcloud_audius_query
+                                                )
+                                                .hint_text("Название трека или исполнитель"),
+                                            );
+
+                                            ui.add_enabled(
+                                                false,
+                                                egui::Button::new("Найти"),
+                                            )
+                                            .on_hover_text(
+                                                "Совместный поиск SoundCloud + Audius подключим следующим этапом."
+                                            );
+                                        });
+
+                                        ui.add_space(12.0);
+                                        ui.separator();
+                                        ui.add_space(24.0);
+
+                                        ui.heading("SoundCloud + Audius");
+
+                                        ui.label(
+                                            "Совместный поиск по двум площадкам появится здесь."
+                                        );
+
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "У каждого результата будет указана площадка, на которой он найден."
+                                            )
+                                            .color(egui::Color32::GRAY)
+                                        );
+                                    }
+
+                                });
+
+                            } // Закрываем LeftTab::OnlineSearch
+
+                        } // Закрываем match self.active_tab
+
+                    }); // Закрываем ui.with_layout
+
+                    // Обработчики нажатий кнопок обновлений.
+                    if check_update_clicked {
+                        self.start_update_check();
                     }
-                });
 
+                    if install_update_clicked {
+                        self.start_update_install();
+                    }
 
-                // 3. ОБРАБОТЧИКИ НАЖАТИЙ.
-                if check_update_clicked {
-                    self.start_update_check();
-                }
-
-                if install_update_clicked {
-                    self.start_update_install();
-                }
-
-
-
-
-        });
+                }); // Закрываем левую панель
         // ОКНО НАСТРОЕК
         let mut settings_open = self.settings_open;
         let window_style = self.window_style;
@@ -1773,6 +3673,15 @@ impl eframe::App for MusicPlayerApp {
 
         // --- СОХРАНЯЕМ РАЗМЕРЫ СУЩЕСТВУЮЩЕГО ПЛЕЕРА ---
         let player_panel_width = half_screen_width;
+        // Получаем информацию о выбранной онлайн-композиции.
+        // Информация только о реально воспроизводимом онлайн-треке.
+        let online_track = self.current_online_track.as_ref().map(|track| {
+            (
+                track.title.clone(),
+                track.uploader.clone(),
+                track.thumbnail_url.clone(),
+            )
+        });
 
         // --- ПРАВАЯ ПАНЕЛЬ: СУЩЕСТВУЮЩИЙ ПЛЕЕР ---
         egui::SidePanel::right("player_panel")
@@ -1795,21 +3704,61 @@ impl eframe::App for MusicPlayerApp {
                 ui.add_space(top_padding);
 
                 ui.vertical_centered(|ui| {
-                    // Обложка
+                    // Большая обложка текущей композиции.
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(cover_size, cover_size),
                         egui::Sense::hover(),
                     );
 
-                    ui.painter()
-                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(45, 45, 45));
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Обложка",
-                        egui::FontId::proportional((cover_size * 0.1).max(24.0)),
-                        egui::Color32::GRAY,
-                    );
+                    if let Some((_, _, Some(url))) = online_track.as_ref() {
+                        // Показываем обложку онлайн-трека.
+                        ui.put(
+                            rect,
+                            egui::Image::new(url.as_str()).fit_to_exact_size(rect.size()),
+                        );
+                    } else if self.current_local_thumbnail.is_some() {
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::Rounding::ZERO,
+                            egui::Color32::from_rgb(25, 25, 25),
+                        );
+
+                        let progress = self
+                            .thumbnail_transition_started
+                            .map(|start| ((now - start) / 0.6).clamp(0.0, 1.0))
+                            .unwrap_or(0.0);
+
+                        // Старый кадр постепенно исчезает.
+                        if let Some(current) = self.current_local_thumbnail.as_ref() {
+                            let opacity = if self.next_local_thumbnail.is_some() {
+                                1.0 - progress
+                            } else {
+                                1.0
+                            };
+
+                            paint_video_frame(ui, rect, current, opacity as f32);
+                        }
+
+                        // Новый кадр постепенно проявляется поверх старого.
+                        if let Some(next) = self.next_local_thumbnail.as_ref() {
+                            paint_video_frame(ui, rect, next, progress as f32);
+                        }
+                    } else {
+                        // Стандартная заглушка, если кадр получить не удалось.
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::Rounding::ZERO,
+                            egui::Color32::from_rgb(45, 45, 45),
+                        );
+
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Обложка",
+                            egui::FontId::proportional((cover_size * 0.1).max(24.0)),
+                            egui::Color32::GRAY,
+                        );
+                    }
 
                     ui.add_space(27.5);
 
@@ -1831,10 +3780,22 @@ impl eframe::App for MusicPlayerApp {
                             }
                         }
                     }
+                    // Если выбран онлайн-трек, показываем его данные
+                    // вместо информации о последнем локальном файле.
+                    if let Some((title, artist, _)) = online_track.as_ref() {
+                        track_title = title.clone();
+                        track_artist = artist.clone();
+                    }
 
                     ui.heading(track_title);
                     ui.label(egui::RichText::new(track_artist).color(egui::Color32::GRAY));
-
+                    if online_track.is_some() {
+                        ui.label(
+                            egui::RichText::new("ОНЛАЙН • воспроизведение пока не подключено")
+                                .size(12.0)
+                                .color(egui::Color32::GRAY),
+                        );
+                    }
                     // ТВОЙ ОТСТУП 70.0
                     ui.add_space(55.0);
 
@@ -1984,6 +3945,7 @@ fn paint_app_window_shadow(ctx: &egui::Context, window_rect: egui::Rect, style: 
     // Рисуем одну сплошную фигуру с квадратными углами.
     painter.rect_filled(shadow_rect, egui::Rounding::ZERO, style.shadow_color);
 }
+
 fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(42.0, 22.0), egui::Sense::click());
 
@@ -1993,32 +3955,37 @@ fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> bool {
         *value = !*value;
     }
 
-    let radius = 11.0;
-
-    // Цвет фона переключателя.
+    // Белый корпус во включённом состоянии.
     let fill = if *value {
-        egui::Color32::from_rgb(46, 160, 90)
+        egui::Color32::WHITE
     } else {
         ui.visuals().widgets.inactive.bg_fill
     };
 
-    // Рисуем корпус переключателя.
-    ui.painter()
-        .rect_filled(rect, egui::Rounding::same(radius), fill);
+    // Корпус с острыми углами.
+    ui.painter().rect_filled(rect, egui::Rounding::ZERO, fill);
 
-    // Положение бегунка зависит от состояния.
+    // Положение квадратного переключателя.
+    let knob_offset = 11.0;
+
     let knob_x = if *value {
-        rect.right() - radius
+        rect.right() - knob_offset
     } else {
-        rect.left() + radius
+        rect.left() + knob_offset
     };
 
-    // Рисуем бегунок.
-    ui.painter().circle_filled(
-        egui::pos2(knob_x, rect.center().y),
-        8.0,
-        egui::Color32::WHITE,
-    );
+    // Контрастный цвет бегунка.
+    let knob_color = if *value {
+        egui::Color32::from_rgb(25, 25, 25)
+    } else {
+        egui::Color32::WHITE
+    };
+
+    let knob_rect =
+        egui::Rect::from_center_size(egui::pos2(knob_x, rect.center().y), egui::vec2(14.0, 14.0));
+
+    ui.painter()
+        .rect_filled(knob_rect, egui::Rounding::ZERO, knob_color);
 
     response.on_hover_text(if *value {
         "Дополнительные звуки включены"
@@ -2061,7 +4028,9 @@ fn show_app_window<R>(
 
 fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_maximized(true),
+        viewport: egui::ViewportBuilder::default()
+            .with_maximized(true)
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
